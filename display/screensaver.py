@@ -2,6 +2,7 @@ import os
 import time
 import random
 import math
+from collections import deque
 import pygame
 import display.display_utils as du
 from datetime import datetime
@@ -21,6 +22,8 @@ class ActiveAlbum:
         
         self.screen_w = screen_w
         self.screen_h = screen_h
+        self._clock_rect = pygame.Rect(self.screen_w - 470, self.screen_h - 270, 470, 270)
+        self._wifi_rect = pygame.Rect(self.screen_w - 120, 0, 120, 100)
         
         self.age = 0.0
         self.state = 'INFLATING'  # INFLATING, HOLDING, DEFLATING, DEAD
@@ -58,10 +61,8 @@ class ActiveAlbum:
                 bounce_y = True
                 
             # Anti-Overlap Guards: Keep away from bottom-right clock and top-right Wi-Fi icon
-            clock_rect = pygame.Rect(self.screen_w - 470, self.screen_h - 270, 470, 270)
-            wifi_rect = pygame.Rect(self.screen_w - 120, 0, 120, 100)
             next_rect = pygame.Rect(new_x, new_y, self.max_size, self.max_size)
-            if next_rect.colliderect(clock_rect) or next_rect.colliderect(wifi_rect):
+            if next_rect.colliderect(self._clock_rect) or next_rect.colliderect(self._wifi_rect):
                 # Reverse both directions if heading into clock space
                 bounce_x = True
                 bounce_y = True
@@ -108,10 +109,12 @@ class ActiveAlbum:
         draw_y = int(self.y) + offset
         
         try:
-            scaled_img = pygame.transform.smoothscale(self.base_image, (current_size, current_size))
-            # Set alpha smoothly for fade effects
-            scaled_img.set_alpha(int(255 * max(0.0, min(1.0, smooth_s)))) 
-            surface.blit(scaled_img, (draw_x, draw_y))
+            if current_size == self.max_size:
+                surface.blit(self.base_image, (draw_x, draw_y))
+            else:
+                scaled_img = pygame.transform.smoothscale(self.base_image, (current_size, current_size))
+                scaled_img.set_alpha(int(255 * max(0.0, min(1.0, smooth_s))))
+                surface.blit(scaled_img, (draw_x, draw_y))
         except Exception:
             pass
 
@@ -134,6 +137,12 @@ class ClockScreensaver:
             
         self.active_albums = []
         self.cached_images = []
+        self._cached_by_path = {}
+        self.recent_hashes = deque(maxlen=12)
+        self.theme_primary = (210, 210, 215)
+        self.theme_secondary = (175, 175, 185)
+        self._clock_cache_key = None
+        self._clock_cache = None
         
         # Grid parameters
         self.album_size = int(self.height * 0.25) 
@@ -148,49 +157,80 @@ class ClockScreensaver:
         self._wifi_icon_cache = {}
         self.refresh_cache()
     
+    def set_theme_colors(self, primary, secondary):
+        """Updates the subtle clock gradient colors from the last played track."""
+        def _lift(rgb):
+            return tuple(int(c * 0.45 + 225 * 0.55) for c in rgb[:3])
+        self.theme_primary = _lift(primary)
+        self.theme_secondary = _lift(secondary)
+        self._clock_cache_key = None
+
     def _draw_from_bag(self, active_hashes):
-        """Draws the next album from a shuffled bag (each shown once before repeats).
-        Skips images currently on screen; reshuffles a fresh bag when depleted."""
+        """Draws the next album from a shuffled bag, avoiding on-screen and recently shown covers."""
         if not self.cached_images:
             return None
 
-        # (Re)build the bag if empty
         if not getattr(self, 'shuffle_bag', None):
             self.shuffle_bag = list(self.cached_images)
             random.shuffle(self.shuffle_bag)
 
-        # Try to pop an image that isn't already on screen
+        avoid = active_hashes | set(self.recent_hashes)
         for _ in range(len(self.shuffle_bag)):
             candidate = self.shuffle_bag.pop()
-            if candidate.get('hash') not in active_hashes:
+            h = candidate.get('hash')
+            if h not in avoid:
+                if h is not None:
+                    self.recent_hashes.append(h)
                 return candidate
-            # It's on screen right now; set aside and keep looking
             self.shuffle_bag.insert(0, candidate)
 
-        # Everything left in the bag is on screen (small pool) — fall back
+        for _ in range(len(self.shuffle_bag)):
+            candidate = self.shuffle_bag.pop()
+            h = candidate.get('hash')
+            if h not in active_hashes:
+                if h is not None:
+                    self.recent_hashes.append(h)
+                return candidate
+            self.shuffle_bag.insert(0, candidate)
+
         available = [img for img in self.cached_images if img.get('hash') not in active_hashes]
         return random.choice(available) if available else None
     
     def refresh_cache(self):
-        """Scans the history directory and builds the surface pool."""
-        self.cached_images = []
-        if not os.path.exists(self.cache_dir): 
+        """Incrementally syncs the history directory into the in-memory surface pool."""
+        if not os.path.exists(self.cache_dir):
+            self._cached_by_path.clear()
+            self.cached_images = []
+            self.shuffle_bag = []
             return
-            
-        files = [os.path.join(self.cache_dir, f) for f in os.listdir(self.cache_dir) if f.endswith('.png')]
-        for f in files:
+
+        current_files = {
+            os.path.join(self.cache_dir, f)
+            for f in os.listdir(self.cache_dir)
+            if f.endswith('.png')
+        }
+
+        changed = False
+        for old_path in list(self._cached_by_path.keys()):
+            if old_path not in current_files:
+                del self._cached_by_path[old_path]
+                changed = True
+
+        for f in sorted(current_files):
+            if f in self._cached_by_path:
+                continue
             try:
                 img = pygame.image.load(f).convert_alpha()
-                # Pre-scale to maximum intended size for massive performance gains
                 img = pygame.transform.smoothscale(img, (self.album_size, self.album_size))
                 img_hash = du.get_surface_signature(img)
-                # Store path along with the surface
-                self.cached_images.append({'path': f, 'surface': img, 'hash': img_hash})
+                self._cached_by_path[f] = {'path': f, 'surface': img, 'hash': img_hash}
+                changed = True
             except Exception:
                 pass
-        
-        # Reset the shuffle bag so it rebuilds from the freshly loaded cache
-        self.shuffle_bag = []
+
+        if changed or not self.cached_images:
+            self.cached_images = list(self._cached_by_path.values())
+            self.shuffle_bag = []
 
     def _get_valid_position(self, size):
         """Rejection sampling to find an overlapping-free coordinate on the screen."""
@@ -337,35 +377,57 @@ class ClockScreensaver:
         rect = icon.get_rect(topright=(self.width - margin_x, margin_y))
         surface.blit(icon, rect)
 
+    def _apply_vertical_gradient(self, text_surf, top_color, bottom_color):
+        """Applies a subtle vertical gradient to a white-rendered text surface."""
+        w, h = text_surf.get_size()
+        if w <= 0 or h <= 0:
+            return text_surf
+        grad = pygame.Surface((1, h), pygame.SRCALPHA)
+        for y in range(h):
+            t = y / max(1, h - 1)
+            r = int(top_color[0] + (bottom_color[0] - top_color[0]) * t)
+            g = int(top_color[1] + (bottom_color[1] - top_color[1]) * t)
+            b = int(top_color[2] + (bottom_color[2] - top_color[2]) * t)
+            grad.set_at((0, y), (r, g, b, 255))
+        grad = pygame.transform.scale(grad, (w, h))
+        out = text_surf.copy()
+        out.blit(grad, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
+        return out
+
     def _draw_clock(self, surface, now):
-        """Renders the date and time with a slow, subtle anti-burn-in jiggle."""
+        """Renders the cached gradient date/time with a slow anti-burn-in jiggle."""
         jiggle_x = math.sin(now * 0.4) * 10
         jiggle_y = math.cos(now * 0.25) * 6
-        
+
         base_x = self.width - 40
         base_y = self.height - 40
-        
-        time_str = datetime.now().strftime("%H:%M")
-        date_str = datetime.now().strftime("%A, %b %d")
-        
-        time_color = (210, 210, 215)
-        date_color = (160, 160, 165)
-        
-        time_surf = self.clock_font.render(time_str, True, time_color)
-        date_surf = self.date_font.render(date_str, True, date_color)
-        
+
+        now_dt = datetime.now()
+        time_str = now_dt.strftime("%H:%M")
+        date_str = now_dt.strftime("%A, %b %d")
+        cache_key = (time_str, date_str, self.theme_primary, self.theme_secondary)
+
+        if self._clock_cache_key != cache_key or self._clock_cache is None:
+            raw_time = self.clock_font.render(time_str, True, (255, 255, 255))
+            time_surf = self._apply_vertical_gradient(raw_time, self.theme_primary, self.theme_secondary)
+            date_color = tuple(int(c * 0.78) for c in self.theme_secondary)
+            date_surf = self.date_font.render(date_str, True, date_color)
+
+            time_shadow = self.clock_font.render(time_str, True, (0, 0, 0))
+            time_shadow.set_alpha(120)
+            date_shadow = self.date_font.render(date_str, True, (0, 0, 0))
+            date_shadow.set_alpha(120)
+
+            self._clock_cache = (time_surf, date_surf, time_shadow, date_shadow)
+            self._clock_cache_key = cache_key
+        else:
+            time_surf, date_surf, time_shadow, date_shadow = self._clock_cache
+
         time_rect = time_surf.get_rect(bottomright=(base_x + jiggle_x, base_y - 45 + jiggle_y))
         date_rect = date_surf.get_rect(topright=(base_x + jiggle_x, time_rect.bottom + 5))
-        
-        # Render drop shadows behind text
-        time_shadow = self.clock_font.render(time_str, True, (0, 0, 0))
-        time_shadow.set_alpha(120)
+
         surface.blit(time_shadow, time_rect.move(3, 3))
-        
-        date_shadow = self.date_font.render(date_str, True, (0, 0, 0))
-        date_shadow.set_alpha(120)
         surface.blit(date_shadow, date_rect.move(2, 2))
-        
         surface.blit(time_surf, time_rect)
         surface.blit(date_surf, date_rect)
 
@@ -401,7 +463,7 @@ class ClockScreensaver:
                 img_dict = self._draw_from_bag(active_hashes)
                 if img_dict is None:
                     break
-                lifespan = random.uniform(11.0, 16.0) 
+                lifespan = random.uniform(6.0, 16.0)
                 self.active_albums.append(ActiveAlbum(img_dict, x, y, self.album_size, lifespan, self.width, self.height))
 
             if len(self.active_albums) < 8 and (now - self.last_spawn_time > self.spawn_interval):

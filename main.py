@@ -80,6 +80,7 @@ class NowPlayingApp:
         # 2. Start the Audio Engine quietly in the background
         logger.info("Booting Audio Engine...")
         self.recognizer = NowPlayingRecognizer()
+        self.display.audio_rms_getter = lambda: self.recognizer.current_rms
 
         # State Tracking
         self.running = False
@@ -107,7 +108,7 @@ class NowPlayingApp:
 
         logger.info(f"Status Callback Update: {msg}")
 
-    def _process_song_match(self, song_dict):
+    async def _process_song_match(self, song_dict):
         """Handles state tracking and triggers a display update when a new song matches."""
         title = song_dict.get('title')
         artist = song_dict.get('artist')
@@ -118,6 +119,16 @@ class NowPlayingApp:
             self.current_title = title
             self.current_artist = artist
             self.first_song_found = True
+
+            # Pre-fetch album art off the 60 FPS UI thread
+            art_url = song_dict.get('cover_art_url') or song_dict.get('image_url')
+            if art_url and not song_dict.get('image_bytes'):
+                import display.display_utils as display_utils
+                loop = asyncio.get_running_loop()
+                song_dict['image_bytes'] = await loop.run_in_executor(
+                    None, display_utils.download_image, art_url
+                )
+
             logger.info("Pushing song data to Display Engine...")
             self.display.update_song(song_dict)
         else:
@@ -194,7 +205,7 @@ class NowPlayingApp:
                             await asyncio.sleep(2)
 
                             # 6. Hand over data to display engine to show album art
-                            self._process_song_match(song_dict)
+                            await self._process_song_match(song_dict)
 
                             # Keep displaying the active playing song for 15 seconds before scanning again
                             logger.info("Holding active display for 10 seconds...")

@@ -210,39 +210,59 @@ def create_circular_shadow(size):
     return shadow
 
 def create_animated_gradient(width, height, theme_colors):
-    """Creates a low-res gradient surface stretched smoothly across coordinates."""
+    """Creates an oversized diagonal gradient surface so accent bands travel across the screen."""
     c_bg = theme_colors.get('b', (20, 20, 20))
     c_prim = theme_colors.get('p', (100, 100, 100))
     c_sec = theme_colors.get('s', (50, 50, 50))
     c_tert = theme_colors.get('t', (20, 20, 20))
 
-    base_size = 48
+    stops = [c_bg, c_prim, c_sec, c_tert, c_bg]
+    base_size = 64
     grad = pygame.Surface((base_size, base_size))
     max_dist = (base_size - 1) * 2.0
-    
+    segs = len(stops) - 1
+
     for y in range(base_size):
         for x in range(base_size):
             ratio = (x + y) / max_dist
-            if ratio < 0.3333:
-                t = ratio * 3.0
-                r = int(c_bg[0] + (c_prim[0] - c_bg[0]) * t)
-                g = int(c_bg[1] + (c_prim[1] - c_bg[1]) * t)
-                b = int(c_bg[2] + (c_prim[2] - c_bg[2]) * t)
-            elif ratio < 0.6666:
-                t = (ratio - 0.3333) * 3.0
-                r = int(c_prim[0] + (c_sec[0] - c_prim[0]) * t)
-                g = int(c_prim[1] + (c_sec[1] - c_prim[1]) * t)
-                b = int(c_prim[2] + (c_sec[2] - c_prim[2]) * t)
-            else:
-                t = (ratio - 0.6666) * 3.0
-                r = int(c_sec[0] + (c_tert[0] - c_sec[0]) * t)
-                g = int(c_sec[1] + (c_tert[1] - c_sec[1]) * t)
-                b = int(c_sec[2] + (c_tert[2] - c_sec[2]) * t)
-            
-            r, g, b = max(0, min(255, r)), max(0, min(255, g)), max(0, min(255, b))
+            pos = min(segs - 1e-6, ratio * segs)
+            idx = int(pos)
+            t = pos - idx
+            c0, c1 = stops[idx], stops[idx + 1]
+            r = max(0, min(255, int(c0[0] + (c1[0] - c0[0]) * t)))
+            g = max(0, min(255, int(c0[1] + (c1[1] - c0[1]) * t)))
+            b = max(0, min(255, int(c0[2] + (c1[2] - c0[2]) * t)))
             grad.set_at((x, y), (r, g, b))
-    
-    return pygame.transform.smoothscale(grad, (int(width * 1.2), int(height * 1.2)))
+
+    return pygame.transform.smoothscale(grad, (int(width * 1.6), int(height * 1.6)))
+
+
+def create_art_glow(size, color_primary, color_secondary):
+    """Creates a bright theme-tinted halo that stays visible outside the album sleeve."""
+    glow = pygame.Surface((size, size), pygame.SRCALPHA)
+    cx = cy = size // 2
+    max_r = size // 2
+    steps = 40
+    def _lift(col):
+        return tuple(min(255, int(v * 0.55 + 255 * 0.45)) for v in col[:3])
+    c_in = _lift(color_primary)
+    c_out = _lift(color_secondary)
+    for i in range(steps, 0, -1):
+        frac = i / steps
+        r = int(max_r * frac)
+        c = (
+            int(c_in[0] * (1.0 - frac) + c_out[0] * frac),
+            int(c_in[1] * (1.0 - frac) + c_out[1] * frac),
+            int(c_in[2] * (1.0 - frac) + c_out[2] * frac),
+        )
+        # Keep halo bright just outside the sleeve (~0.45) and taper smoothly to edge
+        if frac <= 0.48:
+            alpha = 235
+        else:
+            t = (frac - 0.48) / 0.52
+            alpha = int(((1.0 - t) ** 1.7) * 235)
+        pygame.draw.circle(glow, c + (alpha,), (cx, cy), r)
+    return glow
 
 def cache_album_art(cache_key, surface, base_dir):
     """Saves the current album art to a rolling cache directory for the collage screensaver."""

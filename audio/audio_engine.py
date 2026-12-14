@@ -4,6 +4,9 @@ import wave
 import os
 import subprocess
 import math
+import time
+import threading
+from collections import deque
 import numpy as np
 from shazamio import Shazam
 import common.logger_utils as logger_utils
@@ -40,7 +43,67 @@ class NowPlayingRecognizer:
         
         # Completely bypass PyAudio. Hook directly into the OS kernel device strings.
         self.hw_device = self._auto_detect_alsa_mic()
+
+        # Persistent non-blocking mic ring buffer + live RMS for audio-reactive glow
+        self.sample_rate = 48000
+        self.current_rms = 0.0
+        self._ring_lock = threading.Lock()
+        self._ring_chunks = deque()
+        self._ring_bytes = 0
+        self._max_ring_bytes = self.sample_rate * self.sample_width * 12  # 12s buffer
+        self._stream_stop = threading.Event()
+        self._stream_proc = None
+        self._stream_thread = threading.Thread(target=self._mic_reader_loop, daemon=True)
+        self._stream_thread.start()
+
         logger.success("Audio Engine subsystems loaded successfully.")
+
+    def _mic_reader_loop(self):
+        """Continuously reads 48kHz mono PCM from a single arecord stream into a ring buffer."""
+        chunk_bytes = 2048  # 1024 samples (~21.3 ms)
+        while not self._stream_stop.is_set():
+            cmd = [
+                "arecord",
+                "-D", self.hw_device,
+                "-c", str(self.channels),
+                "-r", str(self.sample_rate),
+                "-f", "S16_LE",
+                "-t", "raw",
+                "-q",
+            ]
+            try:
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                self._stream_proc = proc
+                while not self._stream_stop.is_set():
+                    data = proc.stdout.read(chunk_bytes)
+                    if not data:
+                        break
+                    samples = np.frombuffer(data, dtype=np.int16).astype(np.float32)
+                    if self.software_gain != 1.0:
+                        samples = np.clip(samples * self.software_gain, -32768, 32767)
+                        data = samples.astype(np.int16).tobytes()
+
+                    # Normalized RMS (0.0 to 1.0)
+                    rms = float(np.sqrt(np.mean((samples / 32768.0) ** 2))) if len(samples) else 0.0
+                    self.current_rms = min(1.0, max(0.0, rms - 0.004) * 30.0)
+
+                    with self._ring_lock:
+                        self._ring_chunks.append(data)
+                        self._ring_bytes += len(data)
+                        while self._ring_bytes > self._max_ring_bytes and self._ring_chunks:
+                            dropped = self._ring_chunks.popleft()
+                            self._ring_bytes -= len(dropped)
+            except Exception as e:
+                logger.warning(f"Mic stream error: {e}")
+            finally:
+                if self._stream_proc:
+                    try:
+                        self._stream_proc.terminate()
+                    except Exception:
+                        pass
+                    self._stream_proc = None
+            if not self._stream_stop.is_set():
+                time.sleep(1.0)
 
     def _auto_detect_alsa_mic(self):
         """Scans native Linux ALSA devices for a USB microphone."""
@@ -79,56 +142,25 @@ class NowPlayingRecognizer:
         return "default"
 
     def _record_raw_audio(self, seconds, target_rate=48000):
-        """Captures audio using a completely detached, GIL-free Linux OS process."""
-        # Build the native C-level ALSA command
-        cmd = [
-            "arecord", 
-            "-D", self.hw_device,           # The specific ALSA hardware device (e.g., plughw:1,0)
-            "-c", str(self.channels),       # Channels (1 = Mono)
-            "-r", str(target_rate),         # Sample Rate (48000)
-            "-f", "S16_LE",                 # Format (16-bit Little Endian)
-            "-t", "raw",                    # Output raw binary PCM bytes (no headers)
-            "-d", str(int(math.ceil(seconds))), # Duration to record
-            "-q"                            # Quiet mode (no text output)
-        ]
-        
-        try:
-            # Launch the OS process. 
-            # Python completely yields control here and waits for the OS to finish the command.
-            result = subprocess.run(cmd, capture_output=True, timeout=seconds + 2)
-            raw_audio = result.stdout
-            
-        except subprocess.TimeoutExpired:
-            logger.error("OS recording process timed out.")
-            return b"", target_rate
-        except Exception as e:
-            logger.error(f"Failed to capture audio via native OS process: {e}")
-            return b"", target_rate
+        """Slices the latest `seconds` of audio from the persistent ring buffer."""
+        needed_bytes = int(seconds * target_rate * self.sample_width)
+        deadline = time.monotonic() + seconds + 1.5
 
-        # =====================================================================
-        # DSP PIPELINE: Pure Linear Gain Boost (No Soft-Clipping)
-        # =====================================================================
-        if self.software_gain != 1.0 and len(raw_audio) > 0:
-            try:
-                # Load as 16-bit ints, cast to float32 for safe math without overflow
-                audio_data = np.frombuffer(raw_audio, dtype=np.int16).astype(np.float32)
-                
-                # Multiply by gain
-                audio_data *= self.software_gain
-                
-                # Hard-clip at 16-bit boundaries so it doesn't wrap around and explode into static
-                audio_data = np.clip(audio_data, -32768, 32767)
-                
-                # Pack safely back into bytes
-                raw_audio = audio_data.astype(np.int16).tobytes()
-            except Exception as e:
-                logger.warning(f"Gain processing failed: {e}")
+        while time.monotonic() < deadline:
+            with self._ring_lock:
+                if self._ring_bytes >= needed_bytes:
+                    joined = b"".join(self._ring_chunks)
+                    raw_audio = joined[-needed_bytes:]
+                    break
+            time.sleep(0.05)
+        else:
+            with self._ring_lock:
+                joined = b"".join(self._ring_chunks)
+                raw_audio = joined[-needed_bytes:] if joined else b""
 
-        # Automatically save a copy of the audio to disk for debugging
         if self.debug_mic and len(raw_audio) > 0:
-            debug_path = paths.DEBUG_MIC_WAV
-            audio_utils.save_debug_wav(raw_audio, target_rate, debug_path)
-            
+            audio_utils.save_debug_wav(raw_audio, target_rate, paths.DEBUG_MIC_WAV)
+
         return raw_audio, target_rate
 
     def _convert_to_wav_bytes(self, raw_audio, rate=48000):
@@ -259,5 +291,11 @@ class NowPlayingRecognizer:
         return {'is_recognized': False, 'error': 'Max retries reached'}
 
     def close(self):
-        """Cleanly shuts down the audio hardware."""
+        """Cleanly shuts down the persistent audio stream."""
+        self._stream_stop.set()
+        if self._stream_proc:
+            try:
+                self._stream_proc.terminate()
+            except Exception:
+                pass
         logger.info("Audio engine shut down.")

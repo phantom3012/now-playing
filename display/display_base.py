@@ -1,6 +1,7 @@
 import os
 import io
 import math
+import time
 import requests
 import pygame
 from display.screensaver import ClockScreensaver
@@ -84,13 +85,18 @@ class BaseNowPlayingDisplay:
 
         # Cached UI Overlay & Glow (MASSIVE PERFORMANCE BOOST)
         self.glow_base = self._build_glow_base()
+        self.art_glow_surface = None
+        self.audio_rms_getter = None
+        self.smooth_rms = 0.0
         self.ui_overlay = pygame.Surface((self.width, self.height), pygame.SRCALPHA)
         self._render_startup_overlay()
 
-        # Two-Phase Fade Animation Variables
+        # Two-Phase Fade Animation Variables (dt-based smoothstep)
         self.fade_state = 'NONE'  # 'NONE', 'OUT', 'IN'
         self.fade_alpha = 0
-        self.fade_speed = 15
+        self.fade_progress = 0.0
+        self.fade_duration = 0.28
+        self._last_fade_time = time.monotonic()
         self.fade_overlay = pygame.Surface((self.width, self.height)).convert()
         self.fade_overlay.fill((20, 20, 20))  # Dark gray to match the background
         self.fade_snapshot = None  # Holds a flat image of the screen to optimize fading
@@ -216,6 +222,8 @@ class BaseNowPlayingDisplay:
         self.fade_snapshot = self.screen.copy().convert()
         self.fade_state = 'OUT'
         self.fade_alpha = 0
+        self.fade_progress = 0.0
+        self._last_fade_time = time.monotonic()
 
     def set_clock(self):
         """Updates the state to the clock screensaver and triggers a fade."""
@@ -390,26 +398,43 @@ class BaseNowPlayingDisplay:
         self.bg_surface = display_utils.create_animated_gradient(self.width, self.height, self.theme_colors)
         self.bg_animation_progress = 0.0
 
+        # Theme-tinted audio-reactive glow behind the artwork
+        _, _, art_size, _, _ = self._art_geometry()
+        self.art_glow_surface = display_utils.create_art_glow(
+            int(art_size * 2.25), self.color_primary, self.color_secondary
+        )
+
         art_url = song_dict.get('cover_art_url') or song_dict.get('image_url')
         _, _, art_size, _, _ = self._art_geometry()
 
-        if art_url:
+        img_bytes = song_dict.get('image_bytes')
+        if not img_bytes and art_url:
             try:
                 response = requests.get(art_url, timeout=5)
                 if response.status_code == 200:
-                    raw_art = pygame.image.load(io.BytesIO(response.content)).convert_alpha()
+                    img_bytes = response.content
+            except Exception as e:
+                logger.error(f"Error downloading song image: {e}")
 
-                    square_art = display_utils.force_square_crop(raw_art)
-                    scaled_art = pygame.transform.smoothscale(square_art, (art_size, art_size))
+        if img_bytes:
+            try:
+                raw_art = pygame.image.load(io.BytesIO(img_bytes)).convert_alpha()
 
-                    # Engine builds its own left-side graphic from the scaled art
-                    self._build_art_surfaces(song_dict, raw_track, scaled_art, art_size)
-                    self.vinyl_rotation = 0.0
+                square_art = display_utils.force_square_crop(raw_art)
+                scaled_art = pygame.transform.smoothscale(square_art, (art_size, art_size))
+
+                # Engine builds its own left-side graphic from the scaled art
+                self._build_art_surfaces(song_dict, raw_track, scaled_art, art_size)
+                self.vinyl_rotation = 0.0
             except Exception as e:
                 logger.error(f"Error processing song image: {e}")
                 self._reset_art_surfaces()
         else:
             self._reset_art_surfaces()
+
+        # Pass track palette to screensaver for the subtle gradient clock
+        if hasattr(self.screensaver, 'set_theme_colors'):
+            self.screensaver.set_theme_colors(self.color_primary, self.color_secondary)
 
         # Build the shared title/artist/metadata marquee
         self._build_text_layout(song_dict)
@@ -457,14 +482,13 @@ class BaseNowPlayingDisplay:
                 self.screen.blit(self.ui_overlay, (0, 0))
 
         elif self.display_state == 'PLAYING':
-            # 1. Animated gradient background
+            # 1. Travelling diagonal gradient background
             if self.bg_surface:
-                speed = 0.025
-                self.bg_animation_progress += speed
+                self.bg_animation_progress += 0.014
                 oscillation = math.sin(self.bg_animation_progress)
 
-                base_x, base_y = self.width * 0.1, self.height * 0.1
-                amp_x, amp_y = self.width * 0.1, self.height * 0.1
+                base_x, base_y = self.width * 0.30, self.height * 0.30
+                amp_x, amp_y = self.width * 0.28, self.height * 0.28
 
                 self.bg_offset_x = base_x + (oscillation * amp_x)
                 self.bg_offset_y = base_y + (oscillation * amp_y)
@@ -472,8 +496,26 @@ class BaseNowPlayingDisplay:
             else:
                 self.screen.fill((20, 20, 20))
 
-            # 2. Engine-specific left-side graphic
+            # 2. Gentle audio-reactive glow behind artwork
             art_x, art_y, art_size, _, _ = self._art_geometry()
+            if self.art_glow_surface:
+                raw_rms = self.audio_rms_getter() if self.audio_rms_getter else 0.0
+                alpha_step = 0.35 if raw_rms > self.smooth_rms else 0.08
+                self.smooth_rms += (raw_rms - self.smooth_rms) * alpha_step
+                level = min(1.0, max(0.0, self.smooth_rms))
+                glow_scale = 0.80 + (level * 0.28)
+                base_w, base_h = self.art_glow_surface.get_size()
+                scaled_glow = pygame.transform.scale(
+                    self.art_glow_surface, (int(base_w * glow_scale), int(base_h * glow_scale))
+                )
+                glow_alpha = int(30 + level * 165)
+                scaled_glow.set_alpha(glow_alpha)
+                glow_rect = scaled_glow.get_rect(
+                    center=(art_x + art_size // 2, art_y + art_size // 2)
+                )
+                self.screen.blit(scaled_glow, glow_rect)
+
+            # 3. Engine-specific left-side graphic
             self._draw_artwork(art_x, art_y, art_size)
 
             # 3. Synchronized scrolling text marquee
@@ -521,10 +563,17 @@ class BaseNowPlayingDisplay:
         else:
             self._render_live_frame()
 
+        now_mono = time.monotonic()
+        fade_dt = min(0.05, max(0.0, now_mono - self._last_fade_time))
+        self._last_fade_time = now_mono
+
         if self.fade_state == 'OUT':
-            self.fade_alpha += self.fade_speed
-            if self.fade_alpha >= 255:
+            self.fade_progress = min(1.0, self.fade_progress + (fade_dt / self.fade_duration))
+            s = self.fade_progress
+            self.fade_alpha = 255.0 * (s * s * (3.0 - 2.0 * s))
+            if self.fade_progress >= 1.0:
                 self.fade_alpha = 255
+                self.fade_progress = 0.0
                 self.fade_state = 'IN'
 
                 self.display_state = self.next_display_state
@@ -544,9 +593,12 @@ class BaseNowPlayingDisplay:
             self.screen.blit(self.fade_overlay, (0, 0))
 
         elif self.fade_state == 'IN':
-            self.fade_alpha -= self.fade_speed
-            if self.fade_alpha <= 0:
+            self.fade_progress = min(1.0, self.fade_progress + (fade_dt / self.fade_duration))
+            s = 1.0 - self.fade_progress
+            self.fade_alpha = 255.0 * (s * s * (3.0 - 2.0 * s))
+            if self.fade_progress >= 1.0:
                 self.fade_alpha = 0
+                self.fade_progress = 0.0
                 self.fade_state = 'NONE'
                 self.fade_snapshot = None
 

@@ -15,11 +15,14 @@ class AlbumSleeveDisplay(BaseNowPlayingDisplay):
     def _init_engine_state(self):
         """Album-sleeve-specific surfaces not present in the base."""
         self.art_surface = None
+        self.sleeve_shadow = None
         self.vinyl_overlay = None
 
     def _build_art_surfaces(self, song_dict, raw_track, scaled_art, art_size):
         """Builds the rounded album-art sleeve plus the smaller peeking record."""
         self.art_surface = display_utils.round_corners(scaled_art, radius=8)
+        self.sleeve_shadow = pygame.Surface((art_size, art_size), pygame.SRCALPHA)
+        pygame.draw.rect(self.sleeve_shadow, (0, 0, 0, 120), (0, 0, art_size, art_size), border_radius=8)
 
         artist_str = song_dict.get('artist', 'Unknown')
         album_str = song_dict.get('album', 'Unknown')
@@ -39,6 +42,7 @@ class AlbumSleeveDisplay(BaseNowPlayingDisplay):
     def _reset_art_surfaces(self):
         """Clears all sleeve/record surfaces when no art is available."""
         self.art_surface = None
+        self.sleeve_shadow = None
         self.vinyl_surface = None
         self.vinyl_overlay = None
         self.vinyl_shadow = None
@@ -64,8 +68,7 @@ class AlbumSleeveDisplay(BaseNowPlayingDisplay):
                 self.screen.blit(self.vinyl_overlay, overlay_rect)
 
         if self.art_surface:
-            sleeve_shadow = pygame.Surface((art_size, art_size), pygame.SRCALPHA)
-            pygame.draw.rect(sleeve_shadow, (0, 0, 0, 120), (0, 0, art_size, art_size), border_radius=8)
-            self.screen.blit(sleeve_shadow, (art_x + 8, art_y + 8))
+            if self.sleeve_shadow:
+                self.screen.blit(self.sleeve_shadow, (art_x + 8, art_y + 8))
             self.screen.blit(self.art_surface, (art_x, art_y))
             pygame.draw.line(self.screen, (255, 255, 255, 40), (art_x, art_y), (art_x + art_size, art_y), 1)
