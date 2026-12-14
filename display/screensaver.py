@@ -57,10 +57,11 @@ class ActiveAlbum:
             if new_y < 15 or new_y > self.screen_h - self.max_size - 15:
                 bounce_y = True
                 
-            # Anti-Overlap Clock Guard: Keep away from the bottom-right clock area
+            # Anti-Overlap Guards: Keep away from bottom-right clock and top-right Wi-Fi icon
             clock_rect = pygame.Rect(self.screen_w - 470, self.screen_h - 270, 470, 270)
+            wifi_rect = pygame.Rect(self.screen_w - 120, 0, 120, 100)
             next_rect = pygame.Rect(new_x, new_y, self.max_size, self.max_size)
-            if next_rect.colliderect(clock_rect):
+            if next_rect.colliderect(clock_rect) or next_rect.colliderect(wifi_rect):
                 # Reverse both directions if heading into clock space
                 bounce_x = True
                 bounce_y = True
@@ -119,6 +120,7 @@ class ClockScreensaver:
     def __init__(self, width, height, scale_factor, font_regular, font_italic):
         self.width = width
         self.height = height
+        self.scale_factor = scale_factor
         self.cache_dir = paths.ALBUM_CACHE_DIR
         os.makedirs(self.cache_dir, exist_ok=True)
         
@@ -139,6 +141,11 @@ class ClockScreensaver:
         self.spawn_interval = 2.0 
         
         self.last_update_time = time.time()
+        self.wifi_connected = False
+        self.wifi_bars = 0
+        self.last_wifi_poll = 0.0
+        self.wifi_poll_interval = 5.0
+        self._wifi_icon_cache = {}
         self.refresh_cache()
     
     def _draw_from_bag(self, active_hashes):
@@ -187,16 +194,17 @@ class ClockScreensaver:
 
     def _get_valid_position(self, size):
         """Rejection sampling to find an overlapping-free coordinate on the screen."""
-        # Bounding box for the bottom-right clock (extended to prevent spawns in clock margin)
+        # Bounding boxes for bottom-right clock and top-right Wi-Fi icon
         clock_rect = pygame.Rect(self.width - 470, self.height - 270, 470, 270)
+        wifi_rect = pygame.Rect(self.width - 120, 0, 120, 100)
         
         for _ in range(50):  # Give up after 50 random attempts to save CPU
             x = random.randint(20, self.width - size - 20)
             y = random.randint(20, self.height - size - 20)
             test_rect = pygame.Rect(x, y, size, size)
             
-            # Avoid Clock
-            if test_rect.colliderect(clock_rect):
+            # Avoid Clock and Wi-Fi icon
+            if test_rect.colliderect(clock_rect) or test_rect.colliderect(wifi_rect):
                 continue
                 
             # Avoid other active covers
@@ -232,6 +240,102 @@ class ClockScreensaver:
                 return
             lifespan = random.uniform(11.0, 16.0) 
             self.active_albums.append(ActiveAlbum(img_dict, x, y, self.album_size, lifespan, self.width, self.height))
+
+    @staticmethod
+    def _read_wifi_status():
+        """Reads wlan0 link state and signal strength (dBm) from sysfs/procfs."""
+        try:
+            with open('/sys/class/net/wlan0/operstate', 'r', encoding='utf-8') as f:
+                if f.read().strip() != 'up':
+                    return False, 0
+        except OSError:
+            return False, 0
+
+        try:
+            with open('/proc/net/wireless', 'r', encoding='utf-8') as f:
+                for line in f:
+                    if 'wlan0:' in line:
+                        parts = line.split()
+                        # Format: wlan0: status link level noise ...
+                        level_dbm = float(parts[3].rstrip('.'))
+                        if level_dbm >= -65:
+                            return True, 4
+                        elif level_dbm >= -75:
+                            return True, 3
+                        elif level_dbm >= -85:
+                            return True, 2
+                        else:
+                            return True, 1
+        except (OSError, ValueError, IndexError):
+            pass
+
+        return False, 0
+
+    def _get_wifi_icon_surface(self, connected, bars):
+        """Returns a cached, supersampled phone-style Wi-Fi icon surface."""
+        key = (connected, bars)
+        if key in self._wifi_icon_cache:
+            return self._wifi_icon_cache[key]
+
+        target_w = max(36, int(56 * self.scale_factor))
+        target_h = max(28, int(44 * self.scale_factor))
+        ss = 4  # 4x supersampling for crisp anti-aliased arcs
+        w, h = target_w * ss, target_h * ss
+
+        hi_res = pygame.Surface((w, h), pygame.SRCALPHA)
+        cx = w // 2
+        cy = int(h * 0.84)
+
+        active_color = (210, 210, 215)
+        dim_color = (65, 65, 72)
+        off_color = (75, 75, 82)
+        slash_color = (215, 85, 85)
+
+        dot_radius = max(4, int(4.5 * ss * self.scale_factor))
+        arc_thickness = max(4, int(4.0 * ss * self.scale_factor))
+        radii = [
+            int(12.5 * ss * self.scale_factor),
+            int(21.0 * ss * self.scale_factor),
+            int(29.5 * ss * self.scale_factor),
+        ]
+
+        # Base dot (level >= 1)
+        dot_col = (active_color if bars >= 1 else dim_color) if connected else off_color
+        pygame.draw.circle(hi_res, dot_col, (cx, cy), dot_radius)
+
+        # Three concentric Wi-Fi arcs (45 deg to 135 deg)
+        start_angle = math.radians(45)
+        end_angle = math.radians(135)
+        for idx, r in enumerate(radii, start=2):
+            col = (active_color if bars >= idx else dim_color) if connected else off_color
+            rect = pygame.Rect(cx - r, cy - r, r * 2, r * 2)
+            pygame.draw.arc(hi_res, col, rect, start_angle, end_angle, arc_thickness)
+
+        # Disconnected diagonal slash
+        if not connected:
+            pad_x = int(w * 0.18)
+            pad_y = int(h * 0.14)
+            pygame.draw.line(
+                hi_res, slash_color,
+                (pad_x, pad_y), (w - pad_x, h - pad_y),
+                max(4, int(4.2 * ss * self.scale_factor))
+            )
+
+        icon = pygame.transform.smoothscale(hi_res, (target_w, target_h))
+        self._wifi_icon_cache[key] = icon
+        return icon
+
+    def _draw_wifi_icon(self, surface, now):
+        """Polls Wi-Fi status periodically and renders the top-right status icon."""
+        if now - self.last_wifi_poll >= self.wifi_poll_interval:
+            self.last_wifi_poll = now
+            self.wifi_connected, self.wifi_bars = self._read_wifi_status()
+
+        icon = self._get_wifi_icon_surface(self.wifi_connected, self.wifi_bars)
+        margin_x = int(32 * self.scale_factor)
+        margin_y = int(26 * self.scale_factor)
+        rect = icon.get_rect(topright=(self.width - margin_x, margin_y))
+        surface.blit(icon, rect)
 
     def _draw_clock(self, surface, now):
         """Renders the date and time with a slow, subtle anti-burn-in jiggle."""
@@ -310,3 +414,4 @@ class ClockScreensaver:
             album.draw(surface)
                 
         self._draw_clock(surface, now)
+        self._draw_wifi_icon(surface, now)
