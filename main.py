@@ -39,6 +39,9 @@ def load_display_engine(choice):
     if choice == "vinyl":
         logger.info("Display engine selected: vinyl (spinning-vinyl)")
         from display.spinning_vinyl import SpinningVinylDisplay as NowPlayingDisplay
+    elif choice == "rust":
+        logger.info("Display engine selected: rust (Phase 1 GLES2 IPC)")
+        from display.rust_ipc_client import RustIPCDisplay as NowPlayingDisplay
     else:
         logger.info("Display engine selected: standard")
         from display.album_sleeve import AlbumSleeveDisplay as NowPlayingDisplay
@@ -52,7 +55,7 @@ def parse_args():
     )
     parser.add_argument(
         "--display",
-        choices=["standard", "vinyl"],
+        choices=["standard", "vinyl", "rust"],
         default=DEFAULT_DISPLAY,
         help=f"Which display engine to use (default: {DEFAULT_DISPLAY}).",
     )

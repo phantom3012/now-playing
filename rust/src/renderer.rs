@@ -3,18 +3,20 @@
 //! Optimized for the Raspberry Pi 3B `VideoCore` IV GPU at native resolution
 //! (e.g., `2048x1152@60`):
 //! - Background travelling 5-stop diagonal gradient uses a 256x1 repeating
-//!   RGBA texture blended with cosine easing in linear RGB, with UV
-//!   interpolation computed in the vertex shader (one texture sample per pixel).
-//! - Audio-reactive radial halo is drawn as a separate alpha-blended quad
-//!   sampling a pre-baked 128x128 soft radial texture.
-//! - `CLOCK` screensaver dimming skips the gradient entirely when fully dark.
+//!   RGBA texture blended with cosine easing in linear RGB (1 sample/pixel).
+//! - Reusable textured-quad shader handles rotated sprites (spinning vinyl,
+//!   refresh spinner), album sleeve, drop shadow, glow halo, text, clock,
+//!   mosaic tiles, and the top-right Wi-Fi indicator.
 
+use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{anyhow, Context, Result};
+use chrono::Local;
 use glow::HasContext;
 use sdl2::event::Event;
 use sdl2::keyboard::Keycode;
@@ -23,15 +25,22 @@ use signal_hook::consts::SIGTERM;
 use signal_hook::flag;
 use tracing::{info, warn};
 
+use crate::assets::{
+    self, GLOW_TEX_SIZE, GRADIENT_TEX_WIDTH, SHADOW_TEX_SIZE, SPINNER_TEX_SIZE, VINYL_TEX_SIZE,
+    WIFI_TEX_HEIGHT, WIFI_TEX_WIDTH,
+};
+use crate::config::Config;
+use crate::mosaic::MosaicState;
 use crate::protocol::{DisplayMessage, Rgb, ThemeColors};
-
-const GRADIENT_TEX_WIDTH: i32 = 256;
-const GLOW_TEX_SIZE: i32 = 128;
+use crate::text::{RasterizedText, TextRenderer};
+use crate::wifi::WifiStatus;
 
 const CLOCK_BG: (f32, f32, f32) = (12.0 / 255.0, 12.0 / 255.0, 15.0 / 255.0);
+const ALBUM_TEX_SIZE: u32 = 512;
+const MOSAIC_TEX_SIZE: u32 = 256;
+const FONT_FILENAME: &str = "GoogleSans-VariableFont_GRAD,opsz,wght.ttf";
 
-/// Fullscreen gradient vertex shader: computes the diagonal UV coordinate
-/// once per vertex (4 vertices total) instead of per pixel.
+/// Fullscreen gradient vertex shader: computes diagonal UV once per vertex.
 const GRAD_VERT_SRC: &str = r"#version 100
 attribute vec2 a_pos;
 uniform float u_osc;
@@ -53,15 +62,21 @@ void main() {
 }
 ";
 
-/// Positioned textured-quad vertex shader (reused for glow, sleeve, vinyl, icons).
+/// Positioned and rotatable textured-quad vertex shader.
 const QUAD_VERT_SRC: &str = r"#version 100
 attribute vec2 a_pos;
-uniform vec4 u_rect; // (center_x, center_y, half_w, half_h) in NDC
+uniform vec4 u_rect;    // (center_x, center_y, half_w, half_h) in NDC
+uniform vec2 u_rot;     // (cos(angle), sin(angle))
+uniform float u_aspect; // width / height
 varying vec2 v_uv;
 void main() {
-    v_uv = a_pos * 0.5 + 0.5;
-    vec2 pos = u_rect.xy + a_pos * u_rect.zw;
-    gl_Position = vec4(pos, 0.0, 1.0);
+    // Flip V so row 0 of top-down RGBA images renders at the top edge.
+    v_uv = vec2(a_pos.x * 0.5 + 0.5, 0.5 - a_pos.y * 0.5);
+    vec2 local = a_pos * u_rect.zw;
+    vec2 px = vec2(local.x * u_aspect, local.y);
+    vec2 rot = vec2(px.x * u_rot.x - px.y * u_rot.y,
+                    px.x * u_rot.y + px.y * u_rot.x);
+    gl_Position = vec4(u_rect.x + rot.x / u_aspect, u_rect.y + rot.y, 0.0, 1.0);
 }
 ";
 
@@ -76,89 +91,11 @@ void main() {
 }
 ";
 
-/// Converts a clamped `0.0..=1.0` float to a `0..=255` byte.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn unit_to_u8(v: f32) -> u8 {
-    (v.clamp(0.0, 1.0) * 255.0).round() as u8
-}
-
-/// Converts an sRGB channel (`0..=255`) into linear light (`0.0..=1.0`).
-fn srgb_to_linear(c: u8) -> f32 {
-    let v = f32::from(c) / 255.0;
-    if v <= 0.04045 {
-        v / 12.92
-    } else {
-        ((v + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-/// Converts a linear light channel (`0.0..=1.0`) back to sRGB (`0..=255`).
-fn linear_to_srgb(v: f32) -> u8 {
-    let v = v.clamp(0.0, 1.0);
-    let s = if v <= 0.003_130_8 {
-        v * 12.92
-    } else {
-        1.055 * v.powf(1.0 / 2.4) - 0.055
-    };
-    unit_to_u8(s)
-}
-
-/// Smoothly blends two `[u8; 3]` colors in linear RGB using cosine easing
-/// so stop boundaries have zero slope discontinuity (no hard Mach bands).
-fn smooth_blend_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
-    let t = t.clamp(0.0, 1.0);
-    let ease = 0.5 - 0.5 * (t * std::f32::consts::PI).cos();
-    let mix = |ca: u8, cb: u8| {
-        let la = srgb_to_linear(ca);
-        let lb = srgb_to_linear(cb);
-        linear_to_srgb(la + (lb - la) * ease)
-    };
-    [mix(a[0], b[0]), mix(a[1], b[1]), mix(a[2], b[2])]
-}
-
-/// Builds a seamless 5-stop `GRADIENT_TEX_WIDTH x 1` RGBA strip from a theme
-/// using cosine-eased linear-RGB blending to avoid visible hard stops.
-fn build_gradient_strip(theme: &ThemeColors) -> Vec<u8> {
-    let stops = [
-        theme.bg,
-        theme.primary,
-        theme.secondary,
-        theme.tertiary,
-        theme.bg,
-    ];
-    let width = usize::try_from(GRADIENT_TEX_WIDTH).unwrap_or(256);
-    let width_f = f32::from(u16::try_from(GRADIENT_TEX_WIDTH).unwrap_or(256));
-    let mut pixels = Vec::with_capacity(width * 4);
-    for i in 0..GRADIENT_TEX_WIDTH {
-        let u = f32::from(u16::try_from(i).unwrap_or(0)) / width_f;
-        let scaled = u * 4.0;
-        let seg = scaled.floor();
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let idx = (seg as usize).min(3);
-        let frac = scaled - seg;
-        let c = smooth_blend_rgb(stops[idx], stops[idx + 1], frac);
-        pixels.extend_from_slice(&[c[0], c[1], c[2], 255]);
-    }
-    pixels
-}
-
-/// Pre-bakes a soft radial glow texture (`GLOW_TEX_SIZE x GLOW_TEX_SIZE` RGBA).
-fn build_glow_texture() -> Vec<u8> {
-    let size = usize::try_from(GLOW_TEX_SIZE).unwrap_or(128);
-    let denom = f32::from(u16::try_from(GLOW_TEX_SIZE - 1).unwrap_or(127));
-    let mut pixels = Vec::with_capacity(size * size * 4);
-    for y in 0..GLOW_TEX_SIZE {
-        let ny = (f32::from(u16::try_from(y).unwrap_or(0)) / denom) * 2.0 - 1.0;
-        for x in 0..GLOW_TEX_SIZE {
-            let nx = (f32::from(u16::try_from(x).unwrap_or(0)) / denom) * 2.0 - 1.0;
-            let dist = (nx * nx + ny * ny).sqrt();
-            // Smoothstep falloff matching the original `smoothstep(1.0, 0.22, dist)`
-            let t = ((1.0 - dist) / (1.0 - 0.22)).clamp(0.0, 1.0);
-            let alpha = t * t * (3.0 - 2.0 * t);
-            pixels.extend_from_slice(&[255, 255, 255, unit_to_u8(alpha)]);
-        }
-    }
-    pixels
+/// GPU handle + pixel dimensions for a dynamic rasterized texture.
+struct TexAsset {
+    tex: glow::Texture,
+    width: i32,
+    height: i32,
 }
 
 /// Converts an `[u8; 3]` RGB color into normalized `0.0..=1.0` floats.
@@ -264,40 +201,71 @@ unsafe fn create_rgba_texture(
     }
 }
 
-/// Owns all GLES2 shaders, buffers, and textures for the render loop.
+/// Owns all GLES2 shaders, buffers, static textures, and dynamic text/art textures.
 struct GpuState {
     gl: glow::Context,
+    width: i32,
+    height: i32,
+    aspect: f32,
     grad_program: glow::Program,
     grad_u_osc: Option<glow::UniformLocation>,
     grad_u_tex: Option<glow::UniformLocation>,
     grad_tex: glow::Texture,
     quad_program: glow::Program,
     quad_u_rect: Option<glow::UniformLocation>,
+    quad_u_rot: Option<glow::UniformLocation>,
+    quad_u_aspect: Option<glow::UniformLocation>,
     quad_u_tex: Option<glow::UniformLocation>,
     quad_u_color: Option<glow::UniformLocation>,
     glow_tex: glow::Texture,
+    shadow_tex: glow::Texture,
+    vinyl_tex: glow::Texture,
+    spinner_tex: glow::Texture,
+    wifi_tex: glow::Texture,
     white_tex: glow::Texture,
+    cover_tex: Option<glow::Texture>,
+    title_tex: Option<TexAsset>,
+    artist_tex: Option<TexAsset>,
+    meta_tex: Option<TexAsset>,
+    status_tex: Option<TexAsset>,
+    clock_tex: Option<TexAsset>,
+    date_tex: Option<TexAsset>,
+    mosaic_cache: HashMap<usize, glow::Texture>,
     vbo: glow::Buffer,
-    aspect: f32,
+}
+
+/// Current animation & scene state passed into [`GpuState::draw_scene`].
+struct SceneParams<'a> {
+    theme: &'a ThemeColors,
+    osc: f32,
+    smooth_rms: f32,
+    clock_mix: f32,
+    vinyl_angle: f32,
+    spinner_angle: f32,
+    refreshing: bool,
+    has_track: bool,
+    jiggle_ndc: (f32, f32),
+    mosaic: &'a MosaicState,
 }
 
 impl GpuState {
     /// Initializes GLES2 programs, shared unit quad VBO, and pre-baked textures.
+    #[allow(clippy::too_many_lines)]
     fn new(
         gl: glow::Context,
         width: i32,
         height: i32,
         initial_theme: &ThemeColors,
+        initial_wifi: WifiStatus,
     ) -> Result<Self> {
-        let aspect = f64::from(width) / f64::from(height.max(1));
         #[allow(clippy::cast_possible_truncation)]
-        let aspect_f32 = aspect as f32;
+        let aspect = (f64::from(width) / f64::from(height.max(1))) as f32;
+        let clamp = glow::CLAMP_TO_EDGE.cast_signed();
 
         unsafe {
             let grad_program = link_program(&gl, GRAD_VERT_SRC, GRAD_FRAG_SRC)?;
             let quad_program = link_program(&gl, QUAD_VERT_SRC, QUAD_FRAG_SRC)?;
 
-            // Shared unit quad (-1..1 triangle strip) for both shaders.
             let verts: [f32; 8] = [-1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0];
             let vbo = gl
                 .create_buffer()
@@ -308,70 +276,107 @@ impl GpuState {
                 std::mem::size_of_val(&verts),
             );
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STATIC_DRAW);
-
             gl.enable_vertex_attrib_array(0);
             gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 8, 0);
 
-            let grad_u_osc = gl.get_uniform_location(grad_program, "u_osc");
-            let grad_u_tex = gl.get_uniform_location(grad_program, "u_grad_tex");
-            let quad_u_rect = gl.get_uniform_location(quad_program, "u_rect");
-            let quad_u_tex = gl.get_uniform_location(quad_program, "u_tex");
-            let quad_u_color = gl.get_uniform_location(quad_program, "u_color");
-
-            let grad_pixels = build_gradient_strip(initial_theme);
             let grad_tex = create_rgba_texture(
                 &gl,
                 GRADIENT_TEX_WIDTH,
                 1,
                 glow::REPEAT.cast_signed(),
-                glow::CLAMP_TO_EDGE.cast_signed(),
-                &grad_pixels,
+                clamp,
+                &assets::build_gradient_strip(initial_theme),
             )?;
-
-            let glow_pixels = build_glow_texture();
             let glow_tex = create_rgba_texture(
                 &gl,
                 GLOW_TEX_SIZE,
                 GLOW_TEX_SIZE,
-                glow::CLAMP_TO_EDGE.cast_signed(),
-                glow::CLAMP_TO_EDGE.cast_signed(),
-                &glow_pixels,
+                clamp,
+                clamp,
+                &assets::build_glow_texture(),
             )?;
-
-            let white_tex = create_rgba_texture(
+            let shadow_tex = create_rgba_texture(
                 &gl,
-                1,
-                1,
-                glow::CLAMP_TO_EDGE.cast_signed(),
-                glow::CLAMP_TO_EDGE.cast_signed(),
-                &[255, 255, 255, 255],
+                SHADOW_TEX_SIZE,
+                SHADOW_TEX_SIZE,
+                clamp,
+                clamp,
+                &assets::build_shadow_texture(),
             )?;
+            let vinyl_tex = create_rgba_texture(
+                &gl,
+                VINYL_TEX_SIZE,
+                VINYL_TEX_SIZE,
+                clamp,
+                clamp,
+                &assets::build_vinyl_texture(),
+            )?;
+            let spinner_tex = create_rgba_texture(
+                &gl,
+                SPINNER_TEX_SIZE,
+                SPINNER_TEX_SIZE,
+                clamp,
+                clamp,
+                &assets::build_spinner_texture(),
+            )?;
+            let wifi_tex = create_rgba_texture(
+                &gl,
+                WIFI_TEX_WIDTH,
+                WIFI_TEX_HEIGHT,
+                clamp,
+                clamp,
+                &assets::build_wifi_icon_texture(initial_wifi),
+            )?;
+            let white_tex = create_rgba_texture(&gl, 1, 1, clamp, clamp, &[255, 255, 255, 255])?;
 
             gl.viewport(0, 0, width, height);
             gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
             gl.clear_color(CLOCK_BG.0, CLOCK_BG.1, CLOCK_BG.2, 1.0);
 
+            let grad_u_osc = gl.get_uniform_location(grad_program, "u_osc");
+            let grad_u_tex = gl.get_uniform_location(grad_program, "u_grad_tex");
+            let quad_u_rect = gl.get_uniform_location(quad_program, "u_rect");
+            let quad_u_rot = gl.get_uniform_location(quad_program, "u_rot");
+            let quad_u_aspect = gl.get_uniform_location(quad_program, "u_aspect");
+            let quad_u_tex = gl.get_uniform_location(quad_program, "u_tex");
+            let quad_u_color = gl.get_uniform_location(quad_program, "u_color");
+
             Ok(Self {
                 gl,
+                width,
+                height,
+                aspect,
                 grad_program,
                 grad_u_osc,
                 grad_u_tex,
                 grad_tex,
                 quad_program,
                 quad_u_rect,
+                quad_u_rot,
+                quad_u_aspect,
                 quad_u_tex,
                 quad_u_color,
                 glow_tex,
+                shadow_tex,
+                vinyl_tex,
+                spinner_tex,
+                wifi_tex,
                 white_tex,
+                cover_tex: None,
+                title_tex: None,
+                artist_tex: None,
+                meta_tex: None,
+                status_tex: None,
+                clock_tex: None,
+                date_tex: None,
+                mosaic_cache: HashMap::new(),
                 vbo,
-                aspect: aspect_f32,
             })
         }
     }
 
-    /// Uploads a newly generated gradient strip after a theme change.
     fn update_gradient(&self, theme: &ThemeColors) {
-        let grad_pixels = build_gradient_strip(theme);
+        let pixels = assets::build_gradient_strip(theme);
         unsafe {
             self.gl.bind_texture(glow::TEXTURE_2D, Some(self.grad_tex));
             self.gl.tex_sub_image_2d(
@@ -383,73 +388,346 @@ impl GpuState {
                 1,
                 glow::RGBA,
                 glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(Some(&grad_pixels)),
+                glow::PixelUnpackData::Slice(Some(&pixels)),
             );
         }
     }
 
-    /// Draws one frame of the travelling gradient, audio-reactive halo, and clock fade.
-    fn draw_frame(&self, theme: &ThemeColors, osc: f32, smooth_rms: f32, is_clock: f32) {
+    fn update_wifi(&self, status: WifiStatus) {
+        let pixels = assets::build_wifi_icon_texture(status);
         unsafe {
-            if is_clock >= 0.996 {
-                self.gl.clear(glow::COLOR_BUFFER_BIT);
-                return;
-            }
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(self.wifi_tex));
+            self.gl.tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                0,
+                0,
+                WIFI_TEX_WIDTH,
+                WIFI_TEX_HEIGHT,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(&pixels)),
+            );
+        }
+    }
 
-            // 1. Fullscreen travelling diagonal gradient (1 texture fetch/pixel)
-            self.gl.disable(glow::BLEND);
-            self.gl.use_program(Some(self.grad_program));
-            self.gl.active_texture(glow::TEXTURE0);
-            self.gl.bind_texture(glow::TEXTURE_2D, Some(self.grad_tex));
-            self.gl.uniform_1_i32(self.grad_u_tex.as_ref(), 0);
-            self.gl.uniform_1_f32(self.grad_u_osc.as_ref(), osc);
-            self.gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-
-            // 2. Audio-reactive radial halo (textured quad around sleeve position)
-            let radius = 0.42 + smooth_rms * 0.20;
-            // UV height 1.0 == NDC height 2.0
-            let half_h = radius * 2.0;
-            let half_w = half_h / self.aspect;
-            let (pr, pg, pb) = rgb_to_vec3(theme.primary);
-            let (sr, sg, sb) = rgb_to_vec3(theme.secondary);
-            let glow_r = f32::midpoint(pr, sr) * 0.65 + 0.35;
-            let glow_g = f32::midpoint(pg, sg) * 0.65 + 0.35;
-            let glow_b = f32::midpoint(pb, sb) * 0.65 + 0.35;
-            let glow_a = 0.12 + smooth_rms * 0.52;
-
-            self.gl.enable(glow::BLEND);
-            self.gl.use_program(Some(self.quad_program));
-            self.gl.bind_texture(glow::TEXTURE_2D, Some(self.glow_tex));
-            self.gl.uniform_1_i32(self.quad_u_tex.as_ref(), 0);
-            // Sleeve center is at UV (0.30, 0.50) -> NDC (-0.40, 0.0)
-            self.gl
-                .uniform_4_f32(self.quad_u_rect.as_ref(), -0.40, 0.0, half_w, half_h);
-            self.gl
-                .uniform_4_f32(self.quad_u_color.as_ref(), glow_r, glow_g, glow_b, glow_a);
-            self.gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
-
-            // 3. Fade overlay when transitioning toward CLOCK screensaver mode
-            if is_clock > 0.004 {
-                self.gl.bind_texture(glow::TEXTURE_2D, Some(self.white_tex));
-                self.gl
-                    .uniform_4_f32(self.quad_u_rect.as_ref(), 0.0, 0.0, 1.0, 1.0);
-                self.gl.uniform_4_f32(
-                    self.quad_u_color.as_ref(),
-                    CLOCK_BG.0,
-                    CLOCK_BG.1,
-                    CLOCK_BG.2,
-                    is_clock,
-                );
-                self.gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+    fn replace_tex_asset(
+        gl: &glow::Context,
+        slot: &mut Option<TexAsset>,
+        raster: Option<RasterizedText>,
+    ) {
+        if let Some(old) = slot.take() {
+            unsafe {
+                gl.delete_texture(old.tex);
             }
         }
+        if let Some(r) = raster {
+            let clamp = glow::CLAMP_TO_EDGE.cast_signed();
+            if let Ok(tex) =
+                unsafe { create_rgba_texture(gl, r.width, r.height, clamp, clamp, &r.pixels) }
+            {
+                *slot = Some(TexAsset {
+                    tex,
+                    width: r.width,
+                    height: r.height,
+                });
+            }
+        }
+    }
+
+    fn update_cover(&mut self, path: Option<&str>) {
+        if let Some(old) = self.cover_tex.take() {
+            unsafe {
+                self.gl.delete_texture(old);
+            }
+        }
+        let Some(p) = path else {
+            return;
+        };
+        let Ok(pixels) = assets::load_album_png(Path::new(p), ALBUM_TEX_SIZE, true) else {
+            warn!(path = p, "failed to load album cover PNG");
+            return;
+        };
+        let clamp = glow::CLAMP_TO_EDGE.cast_signed();
+        let size_i32 = ALBUM_TEX_SIZE.cast_signed();
+        if let Ok(tex) =
+            unsafe { create_rgba_texture(&self.gl, size_i32, size_i32, clamp, clamp, &pixels) }
+        {
+            self.cover_tex = Some(tex);
+        }
+    }
+
+    fn ensure_mosaic_tex(
+        &mut self,
+        path_idx: usize,
+        mosaic: &MosaicState,
+    ) -> Option<glow::Texture> {
+        if let Some(&tex) = self.mosaic_cache.get(&path_idx) {
+            return Some(tex);
+        }
+        let path = mosaic.path_for(path_idx)?;
+        let pixels = assets::load_album_png(path, MOSAIC_TEX_SIZE, true).ok()?;
+        let clamp = glow::CLAMP_TO_EDGE.cast_signed();
+        let size_i32 = MOSAIC_TEX_SIZE.cast_signed();
+        let tex = unsafe {
+            create_rgba_texture(&self.gl, size_i32, size_i32, clamp, clamp, &pixels).ok()?
+        };
+        self.mosaic_cache.insert(path_idx, tex);
+        Some(tex)
+    }
+
+    fn draw_quad(
+        &self,
+        tex: glow::Texture,
+        rect: (f32, f32, f32, f32),
+        angle_rad: f32,
+        color: (f32, f32, f32, f32),
+    ) {
+        unsafe {
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            self.gl
+                .uniform_4_f32(self.quad_u_rect.as_ref(), rect.0, rect.1, rect.2, rect.3);
+            self.gl
+                .uniform_2_f32(self.quad_u_rot.as_ref(), angle_rad.cos(), angle_rad.sin());
+            self.gl.uniform_4_f32(
+                self.quad_u_color.as_ref(),
+                color.0,
+                color.1,
+                color.2,
+                color.3,
+            );
+            self.gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        }
+    }
+
+    fn draw_text_left(&self, asset: &TexAsset, left_x: f32, center_y: f32, alpha: f32) {
+        #[allow(clippy::cast_possible_truncation)]
+        let half_w = (f64::from(asset.width) / f64::from(self.width.max(1))) as f32;
+        #[allow(clippy::cast_possible_truncation)]
+        let half_h = (f64::from(asset.height) / f64::from(self.height.max(1))) as f32;
+        self.draw_quad(
+            asset.tex,
+            (left_x + half_w, center_y, half_w, half_h),
+            0.0,
+            (1.0, 1.0, 1.0, alpha),
+        );
+    }
+
+    fn draw_text_centered(&self, asset: &TexAsset, center_x: f32, center_y: f32, alpha: f32) {
+        #[allow(clippy::cast_possible_truncation)]
+        let half_w = (f64::from(asset.width) / f64::from(self.width.max(1))) as f32;
+        #[allow(clippy::cast_possible_truncation)]
+        let half_h = (f64::from(asset.height) / f64::from(self.height.max(1))) as f32;
+        self.draw_quad(
+            asset.tex,
+            (center_x, center_y, half_w, half_h),
+            0.0,
+            (1.0, 1.0, 1.0, alpha),
+        );
+    }
+
+    fn draw_scene(&mut self, p: &SceneParams<'_>) {
+        let track_alpha = (1.0 - p.clock_mix).clamp(0.0, 1.0);
+        unsafe {
+            self.gl.clear(glow::COLOR_BUFFER_BIT);
+            if track_alpha > 0.004 {
+                self.gl.disable(glow::BLEND);
+                self.gl.use_program(Some(self.grad_program));
+                self.gl.active_texture(glow::TEXTURE0);
+                self.gl.bind_texture(glow::TEXTURE_2D, Some(self.grad_tex));
+                self.gl.uniform_1_i32(self.grad_u_tex.as_ref(), 0);
+                self.gl.uniform_1_f32(self.grad_u_osc.as_ref(), p.osc);
+                self.gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+
+                self.gl.enable(glow::BLEND);
+                self.gl.use_program(Some(self.quad_program));
+                self.gl.uniform_1_i32(self.quad_u_tex.as_ref(), 0);
+                self.gl
+                    .uniform_1_f32(self.quad_u_aspect.as_ref(), self.aspect);
+
+                if p.has_track {
+                    self.draw_track_layer(p, track_alpha);
+                } else if let Some(ref st) = self.status_tex {
+                    self.draw_text_centered(st, 0.0, 0.0, track_alpha);
+                }
+            } else {
+                self.gl.enable(glow::BLEND);
+                self.gl.use_program(Some(self.quad_program));
+                self.gl.uniform_1_i32(self.quad_u_tex.as_ref(), 0);
+                self.gl
+                    .uniform_1_f32(self.quad_u_aspect.as_ref(), self.aspect);
+            }
+
+            if p.clock_mix > 0.004 {
+                if track_alpha > 0.004 {
+                    self.draw_quad(
+                        self.white_tex,
+                        (0.0, 0.0, 1.0, 1.0),
+                        0.0,
+                        (CLOCK_BG.0, CLOCK_BG.1, CLOCK_BG.2, p.clock_mix),
+                    );
+                }
+                self.draw_clock_layer(p);
+            }
+        }
+    }
+
+    fn draw_track_layer(&self, p: &SceneParams<'_>, alpha: f32) {
+        let sleeve_x = -0.44_f32;
+        let sleeve_y = 0.0_f32;
+        let sleeve_half_h = 0.54_f32;
+        let sleeve_half_w = sleeve_half_h / self.aspect;
+
+        let radius = 0.42 + p.smooth_rms * 0.20;
+        let glow_half_h = radius * 2.0;
+        let glow_half_w = glow_half_h / self.aspect;
+        let (pr, pg, pb) = rgb_to_vec3(p.theme.primary);
+        let (sr, sg, sb) = rgb_to_vec3(p.theme.secondary);
+        let glow_a = (0.12 + p.smooth_rms * 0.52) * alpha;
+        self.draw_quad(
+            self.glow_tex,
+            (sleeve_x, sleeve_y, glow_half_w, glow_half_h),
+            0.0,
+            (
+                f32::midpoint(pr, sr) * 0.65 + 0.35,
+                f32::midpoint(pg, sg) * 0.65 + 0.35,
+                f32::midpoint(pb, sb) * 0.65 + 0.35,
+                glow_a,
+            ),
+        );
+
+        let vinyl_half_h = sleeve_half_h * 0.90;
+        let vinyl_half_w = vinyl_half_h / self.aspect;
+        self.draw_quad(
+            self.vinyl_tex,
+            (
+                sleeve_x,
+                sleeve_y + sleeve_half_h * 0.46,
+                vinyl_half_w,
+                vinyl_half_h,
+            ),
+            p.vinyl_angle,
+            (1.0, 1.0, 1.0, alpha),
+        );
+
+        let shadow_half_h = sleeve_half_h * 1.18;
+        let shadow_half_w = shadow_half_h / self.aspect;
+        self.draw_quad(
+            self.shadow_tex,
+            (
+                sleeve_x + 0.012,
+                sleeve_y - 0.032,
+                shadow_half_w,
+                shadow_half_h,
+            ),
+            0.0,
+            (1.0, 1.0, 1.0, alpha),
+        );
+
+        if let Some(cover) = self.cover_tex {
+            self.draw_quad(
+                cover,
+                (sleeve_x, sleeve_y, sleeve_half_w, sleeve_half_h),
+                0.0,
+                (1.0, 1.0, 1.0, alpha),
+            );
+        } else {
+            self.draw_quad(
+                self.white_tex,
+                (sleeve_x, sleeve_y, sleeve_half_w, sleeve_half_h),
+                0.0,
+                (pr, pg, pb, alpha),
+            );
+        }
+
+        let text_x = sleeve_x + sleeve_half_w + 0.09;
+        if let Some(ref title) = self.title_tex {
+            self.draw_text_left(title, text_x, 0.14, alpha);
+        }
+        if let Some(ref artist) = self.artist_tex {
+            self.draw_text_left(artist, text_x, -0.02, alpha * 0.92);
+        }
+        if let Some(ref meta) = self.meta_tex {
+            self.draw_text_left(meta, text_x, -0.15, alpha * 0.72);
+        }
+
+        if p.refreshing {
+            let spinner_half_h = 0.048_f32;
+            let spinner_half_w = spinner_half_h / self.aspect;
+            self.draw_quad(
+                self.spinner_tex,
+                (0.90, 0.84, spinner_half_w, spinner_half_h),
+                p.spinner_angle,
+                (1.0, 1.0, 1.0, alpha * 0.85),
+            );
+        }
+    }
+
+    fn draw_clock_layer(&mut self, p: &SceneParams<'_>) {
+        for tile in p.mosaic.tiles() {
+            if let Some(tex) = self.ensure_mosaic_tex(tile.path_idx, p.mosaic) {
+                let half_h = tile.size_frac;
+                let half_w = half_h / self.aspect;
+                let cx = tile.x * 2.0 - 1.0;
+                let cy = 1.0 - tile.y * 2.0;
+                self.draw_quad(
+                    tex,
+                    (cx, cy, half_w, half_h),
+                    0.0,
+                    (1.0, 1.0, 1.0, tile.alpha * p.clock_mix),
+                );
+            }
+        }
+
+        let (jx, jy) = p.jiggle_ndc;
+        if let Some(ref clk) = self.clock_tex {
+            self.draw_text_centered(clk, jx, 0.06 + jy, p.clock_mix * 0.95);
+        }
+        if let Some(ref date) = self.date_tex {
+            self.draw_text_centered(date, jx, -0.22 + jy, p.clock_mix * 0.72);
+        }
+
+        #[allow(clippy::cast_possible_truncation)]
+        let wifi_half_w = (f64::from(WIFI_TEX_WIDTH) / f64::from(self.width.max(1))) as f32 * 0.55;
+        #[allow(clippy::cast_possible_truncation)]
+        let wifi_half_h =
+            (f64::from(WIFI_TEX_HEIGHT) / f64::from(self.height.max(1))) as f32 * 0.55;
+        self.draw_quad(
+            self.wifi_tex,
+            (0.92, 0.87, wifi_half_w, wifi_half_h),
+            0.0,
+            (1.0, 1.0, 1.0, p.clock_mix * 0.92),
+        );
     }
 }
 
 impl Drop for GpuState {
     fn drop(&mut self) {
         unsafe {
+            for (_, tex) in self.mosaic_cache.drain() {
+                self.gl.delete_texture(tex);
+            }
+            for asset in [
+                self.title_tex.take(),
+                self.artist_tex.take(),
+                self.meta_tex.take(),
+                self.status_tex.take(),
+                self.clock_tex.take(),
+                self.date_tex.take(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                self.gl.delete_texture(asset.tex);
+            }
+            if let Some(tex) = self.cover_tex.take() {
+                self.gl.delete_texture(tex);
+            }
             self.gl.delete_texture(self.white_tex);
+            self.gl.delete_texture(self.wifi_tex);
+            self.gl.delete_texture(self.spinner_tex);
+            self.gl.delete_texture(self.vinyl_tex);
+            self.gl.delete_texture(self.shadow_tex);
             self.gl.delete_texture(self.glow_tex);
             self.gl.delete_texture(self.grad_tex);
             self.gl.delete_buffer(self.vbo);
@@ -459,8 +737,7 @@ impl Drop for GpuState {
     }
 }
 
-/// Initializes SDL2 (`kmsdrm`), opens a native-resolution fullscreen GLES2
-/// window, and returns the SDL handle, window, GL context, loader, and size.
+/// Initializes SDL2 (`kmsdrm`) and opens a native fullscreen GLES2 window.
 fn init_sdl_window() -> Result<(
     sdl2::Sdl,
     sdl2::video::Window,
@@ -472,7 +749,6 @@ fn init_sdl_window() -> Result<(
     if std::env::var_os("DISPLAY").is_none() {
         std::env::set_var("SDL_VIDEODRIVER", "kmsdrm");
     }
-    // Prevent SDL2 from swallowing SIGTERM/SIGINT so `timeout` and systemd stop work cleanly.
     std::env::set_var("SDL_NO_SIGNAL_HANDLERS", "1");
 
     let sdl = sdl2::init().map_err(|e| anyhow!("SDL2 init failed: {e}"))?;
@@ -521,87 +797,209 @@ fn init_sdl_window() -> Result<(
     Ok((sdl, window, gl_ctx, gl, width, height))
 }
 
-/// Runs the native-resolution GLES2 render loop until `shutdown` becomes `true`.
-pub fn run_gles2_loop(rx: &Receiver<DisplayMessage>, shutdown: &Arc<AtomicBool>) -> Result<()> {
+/// Runs the full Phase 1 native-resolution GLES2 render loop until `shutdown` is `true`.
+pub fn run_gles2_loop(
+    config: &Config,
+    rx: &Receiver<DisplayMessage>,
+    shutdown: &Arc<AtomicBool>,
+) -> Result<()> {
     let (sdl, window, _gl_ctx, gl, width, height) = init_sdl_window()?;
+    let mut wifi = WifiStatus::read();
+    let mut theme = ThemeColors::default();
+    let mut gpu = GpuState::new(gl, width, height, &theme, wifi)?;
 
-    let mut theme = ThemeColors {
-        bg: [24, 36, 54],
-        primary: [255, 92, 168],
-        secondary: [92, 200, 255],
-        tertiary: [40, 32, 72],
-        quaternary: [240, 244, 255],
-    };
-    let gpu = GpuState::new(gl, width, height, &theme)?;
+    let font_path = config.resources_dir.join(FONT_FILENAME);
+    let text_renderer = TextRenderer::from_path(&font_path)
+        .inspect_err(|err| warn!(error = %err, "text rendering disabled"))
+        .ok();
+    let mut mosaic = MosaicState::from_cache_dir(&config.album_cache_dir);
 
     let mut events = sdl
         .event_pump()
         .map_err(|e| anyhow!("event_pump failed: {e}"))?;
-    // Register SIGTERM after SDL2 subsystems & event pump are initialized.
-    // Note: `signal_hook::flag::register` sets the AtomicBool to `true` on signal.
     flag::register(SIGTERM, Arc::clone(shutdown)).context("failed to register SIGTERM handler")?;
 
     let start = Instant::now();
-    let mut target_rms: f32 = 0.25;
-    let mut smooth_rms: f32 = 0.25;
-    let mut is_clock: f32 = 0.0;
-    let mut target_clock: f32 = 0.0;
-    let mut frame_count: u32 = 0;
+    let mut last_frame = Instant::now();
+    let mut wifi_timer = Instant::now();
     let mut fps_timer = Instant::now();
+    let mut frame_count: u32 = 0;
+
+    let mut target_rms = 0.0_f32;
+    let mut smooth_rms = 0.0_f32;
+    let mut clock_mix = 1.0_f32;
+    let mut target_clock = 1.0_f32;
+    let mut has_track = false;
+    let mut refreshing = false;
+    let mut last_minute = String::new();
 
     while !shutdown.load(Ordering::Relaxed) {
-        for event in events.poll_iter() {
-            if matches!(
-                event,
-                Event::Quit { .. }
-                    | Event::KeyDown {
-                        keycode: Some(Keycode::Escape),
-                        ..
-                    }
-            ) {
-                shutdown.store(true, Ordering::Relaxed);
-            }
+        if poll_should_quit(&mut events) {
+            shutdown.store(true, Ordering::Relaxed);
         }
 
-        let mut theme_dirty = false;
+        let now = Instant::now();
+        let dt = now.duration_since(last_frame).as_secs_f32().min(0.1);
+        last_frame = now;
+
         while let Ok(msg) = rx.try_recv() {
-            match msg {
-                DisplayMessage::Track { theme: t, .. } => {
-                    theme = t;
-                    theme_dirty = true;
-                    target_clock = 0.0;
-                }
-                DisplayMessage::Clock => target_clock = 1.0,
-                DisplayMessage::Rms { level } => target_rms = level.clamp(0.0, 1.0),
-                DisplayMessage::Status { .. } | DisplayMessage::Refreshing { .. } => {}
-            }
+            handle_message(
+                msg,
+                &mut gpu,
+                text_renderer.as_ref(),
+                &mut theme,
+                &mut target_clock,
+                &mut target_rms,
+                &mut has_track,
+                &mut refreshing,
+            );
         }
 
-        if theme_dirty {
-            gpu.update_gradient(&theme);
+        if wifi_timer.elapsed().as_secs_f32() >= 5.0 {
+            let next_wifi = WifiStatus::read();
+            if next_wifi != wifi {
+                wifi = next_wifi;
+                gpu.update_wifi(wifi);
+            }
+            wifi_timer = now;
         }
+
+        refresh_clock_textures(&mut gpu, text_renderer.as_ref(), &mut last_minute);
 
         let alpha_step = if target_rms > smooth_rms { 0.30 } else { 0.08 };
         smooth_rms += (target_rms - smooth_rms) * alpha_step;
-        is_clock += (target_clock - is_clock) * 0.08;
+        clock_mix += (target_clock - clock_mix) * (dt * 4.0).min(1.0);
+        if clock_mix > 0.004 {
+            mosaic.update(dt);
+        }
 
-        let osc = (start.elapsed().as_secs_f32() * 0.75).sin() * 0.22;
-        gpu.draw_frame(&theme, osc, smooth_rms, is_clock);
+        let elapsed_s = start.elapsed().as_secs_f32();
+        let scene = SceneParams {
+            theme: &theme,
+            osc: (elapsed_s * 0.75).sin() * 0.22,
+            smooth_rms,
+            clock_mix,
+            vinyl_angle: elapsed_s * 0.65,
+            spinner_angle: -elapsed_s * 4.2,
+            refreshing,
+            has_track,
+            jiggle_ndc: (
+                (elapsed_s * 0.03).sin() * 0.025,
+                (elapsed_s * 0.02).cos() * 0.020,
+            ),
+            mosaic: &mosaic,
+        };
+        gpu.draw_scene(&scene);
         window.gl_swap_window();
 
         frame_count += 1;
-        let elapsed = fps_timer.elapsed().as_secs_f64();
-        if elapsed >= 5.0 {
-            let fps = f64::from(frame_count) / elapsed;
+        let fps_elapsed = fps_timer.elapsed().as_secs_f64();
+        if fps_elapsed >= 5.0 {
+            let fps = f64::from(frame_count) / fps_elapsed;
             info!(
                 fps = format!("{fps:.1}"),
                 width, height, "GLES2 render heartbeat"
             );
             frame_count = 0;
-            fps_timer = Instant::now();
+            fps_timer = now;
         }
     }
 
     info!("GLES2 renderer shut down cleanly");
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_message(
+    msg: DisplayMessage,
+    gpu: &mut GpuState,
+    text_renderer: Option<&TextRenderer>,
+    theme: &mut ThemeColors,
+    target_clock: &mut f32,
+    target_rms: &mut f32,
+    has_track: &mut bool,
+    refreshing: &mut bool,
+) {
+    match msg {
+        DisplayMessage::Track {
+            title,
+            artist,
+            album,
+            release_year,
+            cover_art_path,
+            theme: next_theme,
+        } => {
+            *theme = next_theme;
+            gpu.update_gradient(theme);
+            gpu.update_cover(cover_art_path.as_deref());
+            if let Some(tr) = text_renderer {
+                let meta = match (album.is_empty(), release_year.is_empty()) {
+                    (false, false) => format!("{album} • {release_year}"),
+                    (false, true) => album,
+                    (true, false) => release_year,
+                    (true, true) => String::new(),
+                };
+                let t = tr.rasterize_line(&title, 108.0, [250, 250, 252]);
+                let a = tr.rasterize_line(&artist, 72.0, theme.quaternary);
+                let m = tr.rasterize_line(&meta, 48.0, [205, 210, 222]);
+                GpuState::replace_tex_asset(&gpu.gl, &mut gpu.title_tex, t);
+                GpuState::replace_tex_asset(&gpu.gl, &mut gpu.artist_tex, a);
+                GpuState::replace_tex_asset(&gpu.gl, &mut gpu.meta_tex, m);
+            }
+            *has_track = true;
+            *refreshing = false;
+            *target_clock = 0.0;
+        }
+        DisplayMessage::Clock => {
+            *target_clock = 1.0;
+        }
+        DisplayMessage::Status { message, .. } => {
+            if let Some(tr) = text_renderer {
+                let s = tr.rasterize_line(&message, 68.0, [235, 238, 245]);
+                GpuState::replace_tex_asset(&gpu.gl, &mut gpu.status_tex, s);
+            }
+            if !*has_track {
+                *target_clock = 0.0;
+            }
+        }
+        DisplayMessage::Rms { level } => {
+            *target_rms = level.clamp(0.0, 1.0);
+        }
+        DisplayMessage::Refreshing { active, .. } => {
+            *refreshing = active;
+        }
+    }
+}
+
+fn poll_should_quit(events: &mut sdl2::EventPump) -> bool {
+    events.poll_iter().any(|event| {
+        matches!(
+            event,
+            Event::Quit { .. }
+                | Event::KeyDown {
+                    keycode: Some(Keycode::Escape),
+                    ..
+                }
+        )
+    })
+}
+
+fn refresh_clock_textures(
+    gpu: &mut GpuState,
+    text_renderer: Option<&TextRenderer>,
+    last_minute: &mut String,
+) {
+    let dt_now = Local::now();
+    let minute_key = dt_now.format("%H:%M").to_string();
+    if minute_key == *last_minute {
+        return;
+    }
+    if let Some(tr) = text_renderer {
+        let date_str = dt_now.format("%A, %B %-d").to_string();
+        let clk = tr.rasterize_line(&minute_key, 220.0, [242, 244, 248]);
+        let dt_tex = tr.rasterize_line(&date_str, 54.0, [205, 210, 220]);
+        GpuState::replace_tex_asset(&gpu.gl, &mut gpu.clock_tex, clk);
+        GpuState::replace_tex_asset(&gpu.gl, &mut gpu.date_tex, dt_tex);
+    }
+    *last_minute = minute_key;
 }

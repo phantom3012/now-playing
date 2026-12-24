@@ -1,0 +1,119 @@
+//! Pure-Rust TrueType text rasterizer powered by `fontdue`.
+//!
+//! Renders single-line text into tightly cropped RGBA buffers once per text
+//! change (track change, status change, or minute tick) so the GLES2 renderer
+//! only draws cached textured quads at 60 FPS.
+
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use fontdue::{Font, FontSettings};
+
+use crate::protocol::Rgb;
+
+/// Tightly cropped RGBA bitmap produced from a single line of text.
+#[derive(Debug, Clone)]
+pub struct RasterizedText {
+    /// Width of the bitmap in pixels.
+    pub width: i32,
+    /// Height of the bitmap in pixels.
+    pub height: i32,
+    /// Row-major RGBA bytes (`width * height * 4`).
+    pub pixels: Vec<u8>,
+}
+
+/// Loaded font wrapper for `GoogleSans-VariableFont_GRAD,opsz,wght.ttf`.
+pub struct TextRenderer {
+    font: Font,
+}
+
+impl TextRenderer {
+    /// Loads a TrueType/OpenType font file from `path`.
+    pub fn from_path(path: &Path) -> Result<Self> {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("failed to read font file {}", path.display()))?;
+        let font = Font::from_bytes(bytes, FontSettings::default())
+            .map_err(|err| anyhow::anyhow!("failed to parse font {}: {err}", path.display()))?;
+        Ok(Self { font })
+    }
+
+    /// Rasterizes a single line of text at `px_size` with solid `color` RGB.
+    pub fn rasterize_line(&self, text: &str, px_size: f32, color: Rgb) -> Option<RasterizedText> {
+        if text.is_empty() {
+            return None;
+        }
+
+        let metrics = self.font.horizontal_line_metrics(px_size)?;
+        let ascent = metrics.ascent.ceil();
+        let descent = metrics.descent.floor();
+        let line_h_f = (ascent - descent).max(px_size).ceil();
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let height = line_h_f as usize;
+
+        let mut glyphs = Vec::with_capacity(text.len());
+        let mut cursor_x = 0.0_f32;
+        for ch in text.chars() {
+            let (m, bitmap) = self.font.rasterize(ch, px_size);
+            #[allow(clippy::cast_possible_truncation)]
+            let gx =
+                (cursor_x + f32::from(u16::try_from(m.xmin.max(0)).unwrap_or(0))).round() as i32;
+            let neg_x = if m.xmin < 0 { m.xmin } else { 0 };
+            glyphs.push((m, bitmap, gx + neg_x));
+            cursor_x += m.advance_width;
+        }
+
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let width = cursor_x.ceil().max(1.0) as usize + 2;
+        if width == 0 || height == 0 {
+            return None;
+        }
+
+        let mut pixels = vec![0_u8; width * height * 4];
+        #[allow(clippy::cast_possible_truncation)]
+        let baseline = ascent as i32;
+
+        for (m, bitmap, gx) in glyphs {
+            let gy_top = baseline - m.ymin - i32::try_from(m.height).unwrap_or(0);
+            for row in 0..m.height {
+                let dst_y = gy_top + i32::try_from(row).unwrap_or(0);
+                if dst_y < 0 {
+                    continue;
+                }
+                let Ok(uy) = usize::try_from(dst_y) else {
+                    continue;
+                };
+                if uy >= height {
+                    continue;
+                }
+                for col in 0..m.width {
+                    let coverage = bitmap[row * m.width + col];
+                    if coverage == 0 {
+                        continue;
+                    }
+                    let dst_x = gx + i32::try_from(col).unwrap_or(0);
+                    if dst_x < 0 {
+                        continue;
+                    }
+                    let Ok(ux) = usize::try_from(dst_x) else {
+                        continue;
+                    };
+                    if ux >= width {
+                        continue;
+                    }
+                    let idx = (uy * width + ux) * 4;
+                    let existing_a = pixels[idx + 3];
+                    pixels[idx] = color[0];
+                    pixels[idx + 1] = color[1];
+                    pixels[idx + 2] = color[2];
+                    pixels[idx + 3] = existing_a.max(coverage);
+                }
+            }
+        }
+
+        Some(RasterizedText {
+            width: i32::try_from(width).unwrap_or(1),
+            height: i32::try_from(height).unwrap_or(1),
+            pixels,
+        })
+    }
+}

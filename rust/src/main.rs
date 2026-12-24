@@ -1,10 +1,16 @@
 //! Now Playing — Phase 1 Rust display daemon entrypoint.
 
+#[cfg(feature = "kmsdrm")]
+mod assets;
 mod config;
 mod ipc;
+#[cfg(feature = "kmsdrm")]
+mod mosaic;
 mod protocol;
 #[cfg(feature = "kmsdrm")]
 mod renderer;
+#[cfg(feature = "kmsdrm")]
+mod text;
 mod wifi;
 
 use std::path::{Path, PathBuf};
@@ -45,7 +51,7 @@ fn main() -> Result<()> {
         cache = %config.album_cache_dir.display(),
         resources = %config.resources_dir.display(),
         target_fps = config.target_fps,
-        "Starting now-playing-rs (Phase 1 skeleton)"
+        "Starting now-playing-rs (Phase 1 display)"
     );
 
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -64,7 +70,7 @@ fn main() -> Result<()> {
 
     #[cfg(feature = "kmsdrm")]
     {
-        renderer::run_gles2_loop(&rx, &shutdown)?;
+        renderer::run_gles2_loop(&config, &rx, &shutdown)?;
     }
 
     #[cfg(not(feature = "kmsdrm"))]
