@@ -25,7 +25,7 @@ use tracing::{info, warn};
 
 use crate::protocol::{DisplayMessage, Rgb, ThemeColors};
 
-const GRADIENT_TEX_WIDTH: usize = 64;
+const GRADIENT_TEX_WIDTH: usize = 256;
 const GLOW_TEX_SIZE: usize = 128;
 
 const CLOCK_BG: (f32, f32, f32) = (12.0 / 255.0, 12.0 / 255.0, 15.0 / 255.0);
@@ -38,7 +38,7 @@ uniform float u_osc;
 varying float v_grad_u;
 void main() {
     vec2 uv = a_pos * 0.5 + 0.5;
-    v_grad_u = (uv.x + (1.0 - uv.y)) * 0.5 + u_osc;
+    v_grad_u = (uv.x + (1.0 - uv.y)) * 0.35 + u_osc;
     gl_Position = vec4(a_pos, 0.0, 1.0);
 }
 "#;
@@ -76,17 +76,42 @@ void main() {
 }
 "#;
 
-/// Linearly interpolates two `[u8; 3]` colors.
-fn lerp_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
-    let t = t.clamp(0.0, 1.0);
-    [
-        (f32::from(a[0]) + (f32::from(b[0]) - f32::from(a[0])) * t).round() as u8,
-        (f32::from(a[1]) + (f32::from(b[1]) - f32::from(a[1])) * t).round() as u8,
-        (f32::from(a[2]) + (f32::from(b[2]) - f32::from(a[2])) * t).round() as u8,
-    ]
+/// Converts an sRGB channel (`0..=255`) into linear light (`0.0..=1.0`).
+fn srgb_to_linear(c: u8) -> f32 {
+    let v = f32::from(c) / 255.0;
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
 }
 
-/// Builds a seamless 5-stop `GRADIENT_TEX_WIDTH x 1` RGBA strip from a theme.
+/// Converts a linear light channel (`0.0..=1.0`) back to sRGB (`0..=255`).
+fn linear_to_srgb(v: f32) -> u8 {
+    let v = v.clamp(0.0, 1.0);
+    let s = if v <= 0.003_130_8 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round() as u8
+}
+
+/// Smoothly blends two `[u8; 3]` colors in linear RGB using cosine easing
+/// so stop boundaries have zero slope discontinuity (no hard Mach bands).
+fn smooth_blend_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let t = t.clamp(0.0, 1.0);
+    let ease = 0.5 - 0.5 * (t * std::f32::consts::PI).cos();
+    let mix = |ca: u8, cb: u8| {
+        let la = srgb_to_linear(ca);
+        let lb = srgb_to_linear(cb);
+        linear_to_srgb(la + (lb - la) * ease)
+    };
+    [mix(a[0], b[0]), mix(a[1], b[1]), mix(a[2], b[2])]
+}
+
+/// Builds a seamless 5-stop `GRADIENT_TEX_WIDTH x 1` RGBA strip from a theme
+/// using cosine-eased linear-RGB blending to avoid visible hard stops.
 fn build_gradient_strip(theme: &ThemeColors) -> Vec<u8> {
     let stops = [
         theme.bg,
@@ -101,7 +126,7 @@ fn build_gradient_strip(theme: &ThemeColors) -> Vec<u8> {
         let scaled = u * 4.0;
         let idx = (scaled.floor() as usize).min(3);
         let frac = scaled - idx as f32;
-        let c = lerp_rgb(stops[idx], stops[idx + 1], frac);
+        let c = smooth_blend_rgb(stops[idx], stops[idx + 1], frac);
         pixels.extend_from_slice(&[c[0], c[1], c[2], 255]);
     }
     pixels
