@@ -83,24 +83,29 @@ class RustIPCDisplay:
         )
 
     def _extract_theme(self, song_dict):
-        joe = song_dict.get("joecolor") or ""
+        raw_track = song_dict.get("raw_data", {}).get("track", {})
+        joe = raw_track.get("images", {}).get("joecolor", "") or song_dict.get("joecolor") or ""
         try:
             palette = display_utils.parse_joecolor(joe)
-            return {
-                "bg": list(palette.get("b", (24, 36, 54))),
-                "primary": list(palette.get("p", (106, 168, 255))),
-                "secondary": list(palette.get("s", (195, 125, 235))),
-                "tertiary": list(palette.get("t", (43, 67, 104))),
-                "quaternary": list(palette.get("q", (226, 232, 245))),
-            }
-        except Exception:
-            return {
-                "bg": [24, 36, 54],
-                "primary": [106, 168, 255],
-                "secondary": [195, 125, 235],
-                "tertiary": [43, 67, 104],
-                "quaternary": [226, 232, 245],
-            }
+            if palette:
+                theme = {
+                    "bg": list(palette.get("b", (40, 40, 40))),
+                    "primary": list(palette.get("p", (255, 255, 255))),
+                    "secondary": list(palette.get("s", (220, 220, 220))),
+                    "tertiary": list(palette.get("t", (180, 180, 180))),
+                    "quaternary": list(palette.get("q", (150, 150, 150))),
+                }
+                logger.info(f"Parsed joecolor theme: {theme}")
+                return theme
+        except Exception as exc:
+            logger.warning(f"Failed to parse joecolor '{joe}': {exc}")
+        return {
+            "bg": [40, 40, 40],
+            "primary": [106, 168, 255],
+            "secondary": [195, 125, 235],
+            "tertiary": [60, 75, 110],
+            "quaternary": [226, 232, 245],
+        }
 
     def _cache_cover_art(self, song_dict):
         image_bytes = song_dict.get("image_bytes")
@@ -141,6 +146,7 @@ class RustIPCDisplay:
         """Sends a recognized track payload and cached artwork path to Rust."""
         self.display_state = "PLAYING"
         cover_path = self._cache_cover_art(song_dict)
+        logger.info(f"Sending track to Rust display: '{song_dict.get('title')}' cover={cover_path}")
         self._send(
             {
                 "type": "track",

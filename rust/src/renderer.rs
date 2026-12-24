@@ -736,12 +736,12 @@ impl GpuState {
         let sleeve_half_h = 0.54_f32;
         let sleeve_half_w = sleeve_half_h / self.aspect;
 
-        let radius = 0.42 + p.smooth_rms * 0.20;
-        let glow_half_h = radius * 2.0;
+        let glow_scale = 0.80 + p.smooth_rms * 0.28;
+        let glow_half_h = sleeve_half_h * 2.25 * glow_scale;
         let glow_half_w = glow_half_h / self.aspect;
         let (pr, pg, pb) = rgb_to_vec3(p.theme.primary);
         let (sr, sg, sb) = rgb_to_vec3(p.theme.secondary);
-        let glow_a = (0.12 + p.smooth_rms * 0.52) * alpha;
+        let glow_a = (0.12 + p.smooth_rms * 0.64) * alpha;
         self.draw_quad(
             self.glow_tex,
             (sleeve_x, sleeve_y, glow_half_w, glow_half_h),
@@ -1122,13 +1122,18 @@ fn handle_message(
             *track_started = Instant::now();
         }
         DisplayMessage::Clock => {
+            *has_track = false;
+            *refreshing = false;
             *target_clock = 1.0;
         }
         DisplayMessage::Status { message, .. } => {
             if !*has_track {
-                *status_theme_idx = (*status_theme_idx + 1) % STATUS_THEMES.len();
-                *theme = STATUS_THEMES[*status_theme_idx].clone();
-                gpu.update_gradient(theme);
+                // Pick one new gradient per session (only when leaving CLOCK screensaver).
+                if *target_clock > 0.5 {
+                    *status_theme_idx = (*status_theme_idx + 1) % STATUS_THEMES.len();
+                    *theme = STATUS_THEMES[*status_theme_idx].clone();
+                    gpu.update_gradient(theme);
+                }
                 *target_clock = 0.0;
             }
             if let Some(tr) = text_renderer {
