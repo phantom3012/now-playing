@@ -5,6 +5,7 @@ following `rust/PROTOCOL.md`, allowing Python to keep handling audio capture,
 YAMNet detection, and Shazam recognition while Rust renders at native 2K/60.
 """
 
+import hashlib
 import json
 import os
 import socket
@@ -106,6 +107,19 @@ class RustIPCDisplay:
         if not image_bytes:
             return None
         os.makedirs(CACHE_DIR, exist_ok=True)
+        digest = hashlib.sha256(image_bytes).hexdigest()
+        # Reuse existing file if identical cover art is already cached.
+        for name in os.listdir(CACHE_DIR):
+            if not name.lower().endswith(".png"):
+                continue
+            existing = os.path.join(CACHE_DIR, name)
+            try:
+                with open(existing, "rb") as handle:
+                    if hashlib.sha256(handle.read()).hexdigest() == digest:
+                        return existing
+            except OSError:
+                continue
+
         key = "".join(
             ch
             for ch in (
@@ -114,7 +128,7 @@ class RustIPCDisplay:
             if ch.isalnum()
         )
         if not key:
-            key = str(song_dict.get("track_key") or "current_cover")
+            key = str(song_dict.get("track_key") or digest[:12])
         path = os.path.join(CACHE_DIR, f"{key}.png")
         try:
             with open(path, "wb") as handle:

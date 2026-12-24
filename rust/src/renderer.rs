@@ -39,6 +39,51 @@ const CLOCK_BG: (f32, f32, f32) = (12.0 / 255.0, 12.0 / 255.0, 15.0 / 255.0);
 const ALBUM_TEX_SIZE: u32 = 512;
 const MOSAIC_TEX_SIZE: u32 = 256;
 const FONT_FILENAME: &str = "GoogleSans-VariableFont_GRAD,opsz,wght.ttf";
+const STATUS_FONT_PX: f32 = 96.0;
+
+/// Curated ambient gradient palettes cycled on each status screen.
+const STATUS_THEMES: [ThemeColors; 5] = [
+    // Midnight Neon (pink + cyan)
+    ThemeColors {
+        bg: [20, 26, 52],
+        primary: [255, 92, 168],
+        secondary: [86, 198, 255],
+        tertiary: [46, 28, 86],
+        quaternary: [242, 245, 252],
+    },
+    // Sunset Amber (coral + gold)
+    ThemeColors {
+        bg: [36, 18, 34],
+        primary: [255, 134, 82],
+        secondary: [255, 200, 102],
+        tertiary: [96, 32, 72],
+        quaternary: [252, 244, 236],
+    },
+    // Aurora Emerald (mint + cobalt)
+    ThemeColors {
+        bg: [12, 32, 38],
+        primary: [58, 224, 178],
+        secondary: [82, 152, 255],
+        tertiary: [24, 62, 78],
+        quaternary: [236, 250, 246],
+    },
+    // Velvet Orchid (orchid + rose)
+    ThemeColors {
+        bg: [28, 16, 46],
+        primary: [198, 102, 255],
+        secondary: [255, 112, 158],
+        tertiary: [64, 34, 102],
+        quaternary: [248, 240, 252],
+    },
+    // Ocean Dusk (sky + periwinkle)
+    ThemeColors {
+        bg: [14, 24, 48],
+        primary: [64, 178, 255],
+        secondary: [122, 118, 255],
+        tertiary: [26, 52, 86],
+        quaternary: [238, 244, 255],
+    },
+];
 
 /// Fullscreen gradient vertex shader: computes diagonal UV once per vertex.
 const GRAD_VERT_SRC: &str = r"#version 100
@@ -513,17 +558,34 @@ impl GpuState {
         );
     }
 
-    fn draw_text_centered(&self, asset: &TexAsset, center_x: f32, center_y: f32, alpha: f32) {
+    fn draw_text_centered(
+        &self,
+        asset: &TexAsset,
+        center_x: f32,
+        center_y: f32,
+        color: (f32, f32, f32, f32),
+    ) {
         #[allow(clippy::cast_possible_truncation)]
         let half_w = (f64::from(asset.width) / f64::from(self.width.max(1))) as f32;
         #[allow(clippy::cast_possible_truncation)]
         let half_h = (f64::from(asset.height) / f64::from(self.height.max(1))) as f32;
-        self.draw_quad(
-            asset.tex,
-            (center_x, center_y, half_w, half_h),
-            0.0,
-            (1.0, 1.0, 1.0, alpha),
+        self.draw_quad(asset.tex, (center_x, center_y, half_w, half_h), 0.0, color);
+    }
+
+    fn draw_text_centered_shadowed(
+        &self,
+        asset: &TexAsset,
+        center_x: f32,
+        center_y: f32,
+        alpha: f32,
+    ) {
+        self.draw_text_centered(
+            asset,
+            center_x + 0.003,
+            center_y - 0.007,
+            (0.0, 0.0, 0.0, alpha * 0.72),
         );
+        self.draw_text_centered(asset, center_x, center_y, (1.0, 1.0, 1.0, alpha));
     }
 
     fn draw_scene(&mut self, p: &SceneParams<'_>) {
@@ -548,7 +610,7 @@ impl GpuState {
                 if p.has_track {
                     self.draw_track_layer(p, track_alpha);
                 } else if let Some(ref st) = self.status_tex {
-                    self.draw_text_centered(st, 0.0, 0.0, track_alpha);
+                    self.draw_text_centered_shadowed(st, 0.0, 0.0, track_alpha);
                 }
             } else {
                 self.gl.enable(glow::BLEND);
@@ -680,11 +742,18 @@ impl GpuState {
         }
 
         let (jx, jy) = p.jiggle_ndc;
+        // Soft dark oval scrim behind clock & date so bright mosaic tiles never wash text out.
+        self.draw_quad(
+            self.glow_tex,
+            (jx, -0.05 + jy, 0.62, 0.68),
+            0.0,
+            (0.0, 0.0, 0.0, p.clock_mix * 0.62),
+        );
         if let Some(ref clk) = self.clock_tex {
-            self.draw_text_centered(clk, jx, 0.06 + jy, p.clock_mix * 0.95);
+            self.draw_text_centered_shadowed(clk, jx, 0.06 + jy, p.clock_mix * 0.97);
         }
         if let Some(ref date) = self.date_tex {
-            self.draw_text_centered(date, jx, -0.22 + jy, p.clock_mix * 0.72);
+            self.draw_text_centered_shadowed(date, jx, -0.22 + jy, p.clock_mix * 0.90);
         }
 
         #[allow(clippy::cast_possible_truncation)]
@@ -805,7 +874,8 @@ pub fn run_gles2_loop(
 ) -> Result<()> {
     let (sdl, window, _gl_ctx, gl, width, height) = init_sdl_window()?;
     let mut wifi = WifiStatus::read();
-    let mut theme = ThemeColors::default();
+    let mut theme = STATUS_THEMES[0].clone();
+    let mut status_theme_idx: usize = 0;
     let mut gpu = GpuState::new(gl, width, height, &theme, wifi)?;
 
     let font_path = config.resources_dir.join(FONT_FILENAME);
@@ -852,6 +922,7 @@ pub fn run_gles2_loop(
                 &mut target_rms,
                 &mut has_track,
                 &mut refreshing,
+                &mut status_theme_idx,
             );
         }
 
@@ -919,6 +990,7 @@ fn handle_message(
     target_rms: &mut f32,
     has_track: &mut bool,
     refreshing: &mut bool,
+    status_theme_idx: &mut usize,
 ) {
     match msg {
         DisplayMessage::Track {
@@ -954,12 +1026,15 @@ fn handle_message(
             *target_clock = 1.0;
         }
         DisplayMessage::Status { message, .. } => {
-            if let Some(tr) = text_renderer {
-                let s = tr.rasterize_line(&message, 68.0, [235, 238, 245]);
-                GpuState::replace_tex_asset(&gpu.gl, &mut gpu.status_tex, s);
-            }
             if !*has_track {
+                *status_theme_idx = (*status_theme_idx + 1) % STATUS_THEMES.len();
+                *theme = STATUS_THEMES[*status_theme_idx].clone();
+                gpu.update_gradient(theme);
                 *target_clock = 0.0;
+            }
+            if let Some(tr) = text_renderer {
+                let s = tr.rasterize_line(&message, STATUS_FONT_PX, [248, 250, 255]);
+                GpuState::replace_tex_asset(&gpu.gl, &mut gpu.status_tex, s);
             }
         }
         DisplayMessage::Rms { level } => {
@@ -997,7 +1072,7 @@ fn refresh_clock_textures(
     if let Some(tr) = text_renderer {
         let date_str = dt_now.format("%A, %B %-d").to_string();
         let clk = tr.rasterize_line(&minute_key, 220.0, [242, 244, 248]);
-        let dt_tex = tr.rasterize_line(&date_str, 54.0, [205, 210, 220]);
+        let dt_tex = tr.rasterize_line(&date_str, 58.0, [234, 238, 246]);
         GpuState::replace_tex_asset(&gpu.gl, &mut gpu.clock_tex, clk);
         GpuState::replace_tex_asset(&gpu.gl, &mut gpu.date_tex, dt_tex);
     }

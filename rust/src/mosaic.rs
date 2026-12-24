@@ -1,11 +1,14 @@
 //! Drifting album-art mosaic screensaver state manager.
 //!
-//! Scans `album_cache/*.png`, keeps up to [`MAX_ACTIVE_TILES`] active tiles
-//! drifting gently across the `CLOCK` screensaver canvas with smooth fade-in
-//! and fade-out, and recycles slots with a shuffled cooldown order so the same
-//! cover does not repeat back-to-back.
+//! Scans `album_cache/*.png`, deduplicates files by content hash so identical
+//! cover art never repeats in the pool, keeps up to [`MAX_ACTIVE_TILES`]
+//! strictly distinct tiles visible at once, and drifts them smoothly across
+//! the `CLOCK` screensaver canvas.
 
+use std::collections::hash_map::DefaultHasher;
+use std::collections::HashSet;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 /// Maximum number of simultaneously visible mosaic tiles.
@@ -34,7 +37,7 @@ pub struct MosaicTile {
     pub alpha: f32,
 }
 
-/// Manages the rotating bag of cached album covers and active drifting tiles.
+/// Manages the rotating bag of unique cached album covers and active tiles.
 pub struct MosaicState {
     paths: Vec<PathBuf>,
     tiles: Vec<MosaicTile>,
@@ -42,10 +45,17 @@ pub struct MosaicState {
     seed: u64,
 }
 
+fn content_hash(path: &Path) -> Option<u64> {
+    let bytes = fs::read(path).ok()?;
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    Some(hasher.finish())
+}
+
 impl MosaicState {
-    /// Scans `cache_dir` for `.png` files and seeds staggered active tiles.
+    /// Scans `cache_dir` for unique `.png` covers and seeds distinct active tiles.
     pub fn from_cache_dir(cache_dir: &Path) -> Self {
-        let mut paths = Vec::new();
+        let mut raw_paths = Vec::new();
         if let Ok(entries) = fs::read_dir(cache_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
@@ -53,11 +63,21 @@ impl MosaicState {
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("png"))
                 {
+                    raw_paths.push(p);
+                }
+            }
+        }
+        raw_paths.sort();
+
+        let mut seen = HashSet::new();
+        let mut paths = Vec::with_capacity(raw_paths.len());
+        for p in raw_paths {
+            if let Some(h) = content_hash(&p) {
+                if seen.insert(h) {
                     paths.push(p);
                 }
             }
         }
-        paths.sort();
 
         let mut state = Self {
             paths,
@@ -68,7 +88,7 @@ impl MosaicState {
 
         let count = state.paths.len().min(MAX_ACTIVE_TILES);
         for i in 0..count {
-            let mut tile = state.spawn_tile(i);
+            let mut tile = state.spawn_tile(i, None);
             // Stagger initial lifespans so tiles fade asynchronously.
             tile.age = f32::from(u8::try_from(i).unwrap_or(0)) * 2.1;
             state.tiles.push(tile);
@@ -114,9 +134,30 @@ impl MosaicState {
                 t.age >= t.lifetime
             };
             if expired {
-                self.tiles[i] = self.spawn_tile(i);
+                let old_idx = self.tiles[i].path_idx;
+                self.tiles[i] = self.spawn_tile(i, Some(old_idx));
             }
         }
+    }
+
+    /// Picks the next `path_idx` that is not currently displayed in any other slot.
+    fn next_unique_path_idx(&mut self, exclude_old: Option<usize>) -> usize {
+        let len = self.paths.len();
+        if len == 0 {
+            return 0;
+        }
+        for _ in 0..len {
+            let candidate = self.next_cursor % len;
+            self.next_cursor = self.next_cursor.wrapping_add(1);
+            let in_use = self.tiles.iter().any(|t| t.path_idx == candidate);
+            let is_old = exclude_old == Some(candidate) && len > self.tiles.len();
+            if !in_use && !is_old {
+                return candidate;
+            }
+        }
+        let fallback = self.next_cursor % len;
+        self.next_cursor = self.next_cursor.wrapping_add(1);
+        fallback
     }
 
     /// Simple deterministic xorshift64 pseudo-random float in `0.0..1.0`.
@@ -133,14 +174,8 @@ impl MosaicState {
         }
     }
 
-    fn spawn_tile(&mut self, slot: usize) -> MosaicTile {
-        let path_idx = if self.paths.is_empty() {
-            0
-        } else {
-            let idx = self.next_cursor % self.paths.len();
-            self.next_cursor = self.next_cursor.wrapping_add(1);
-            idx
-        };
+    fn spawn_tile(&mut self, slot: usize, exclude_old: Option<usize>) -> MosaicTile {
+        let path_idx = self.next_unique_path_idx(exclude_old);
 
         let slot_f = f32::from(u8::try_from(slot).unwrap_or(0));
         let col = (slot_f % 3.0) / 3.0 + 0.16;
