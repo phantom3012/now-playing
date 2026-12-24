@@ -31,7 +31,7 @@ class MusicDetector:
             return
 
         try:
-            self.interpreter = tflite.Interpreter(model_path=model_path)
+            self.interpreter = tflite.Interpreter(model_path=model_path, num_threads=2)
             self.interpreter.allocate_tensors()
             self.input_details = self.interpreter.get_input_details()
             self.output_details = self.interpreter.get_output_details()
