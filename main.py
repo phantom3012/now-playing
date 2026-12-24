@@ -234,6 +234,8 @@ class NowPlayingApp:
 
     def _handle_pygame_events(self):
         """Processes keypresses and window close hooks from SDL."""
+        if not pygame.display.get_init():
+            return
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 logger.info("SDL QUIT event received.")
