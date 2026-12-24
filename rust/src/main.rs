@@ -17,7 +17,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
+#[cfg(not(feature = "kmsdrm"))]
 use signal_hook::consts::SIGTERM;
+#[cfg(not(feature = "kmsdrm"))]
 use signal_hook::flag;
 use tracing::info;
 
@@ -46,8 +48,9 @@ fn main() -> Result<()> {
         "Starting now-playing-rs (Phase 1 skeleton)"
     );
 
-    let running = Arc::new(AtomicBool::new(true));
-    flag::register(SIGTERM, Arc::clone(&running))?;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    #[cfg(not(feature = "kmsdrm"))]
+    flag::register(SIGTERM, Arc::clone(&shutdown))?;
 
     let (tx, rx) = mpsc::channel::<DisplayMessage>();
     ipc::spawn_ipc_server(&config.socket_path, tx)?;
@@ -61,12 +64,12 @@ fn main() -> Result<()> {
 
     #[cfg(feature = "kmsdrm")]
     {
-        renderer::run_gles2_loop(rx, running)?;
+        renderer::run_gles2_loop(rx, shutdown)?;
     }
 
     #[cfg(not(feature = "kmsdrm"))]
     {
-        while running.load(Ordering::Relaxed) {
+        while !shutdown.load(Ordering::Relaxed) {
             while let Ok(msg) = rx.try_recv() {
                 info!(?msg, "Received IPC message");
             }
