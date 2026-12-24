@@ -1,5 +1,6 @@
 import sys
 import json
+import wave
 import ctypes
 import common.logger_utils as logger_utils
 
@@ -36,14 +37,9 @@ def force_utf8_console():
     # Silence ALSA before doing anything else
     silence_alsa_errors()
 
-    if sys.stdout.encoding.lower() != 'utf-8':
-        try:
-            sys.stdout.reconfigure(encoding='utf-8')
-            sys.stderr.reconfigure(encoding='utf-8')
-        except AttributeError:
-            import codecs
-            sys.stdout = codecs.getwriter('utf-8')(sys.stdout.buffer, 'strict')
-            sys.stderr = codecs.getwriter('utf-8')(sys.stderr.buffer, 'strict')
+    if sys.stdout.encoding and sys.stdout.encoding.lower() != 'utf-8':
+        sys.stdout.reconfigure(encoding='utf-8')
+        sys.stderr.reconfigure(encoding='utf-8')
 
 def parse_shazam_metadata(shazam_dict):
     """Extracts critical UI strings, image URLs, and the raw payload for joe_colors."""
@@ -101,7 +97,6 @@ def dump_metadata_json(song_dict, filepath):
 def save_debug_wav(raw_audio, rate, filepath):
     """Saves raw PCM bytes as a standard WAV file for mic debugging."""
     try:
-        import wave
         with wave.open(filepath, 'wb') as wav_file:
             wav_file.setnchannels(1) # Mono
             wav_file.setsampwidth(2) # 16-bit

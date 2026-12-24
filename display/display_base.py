@@ -180,7 +180,7 @@ class BaseNowPlayingDisplay:
             self.height = 900
 
         self.hardware_screen = pygame.display.set_mode((self.width, self.height), flags)
-        self.screen = pygame.Surface((self.width, self.height)).convert()
+        self.screen = self.hardware_screen
         pygame.mouse.set_visible(False)
         pygame.display.set_caption("Now Playing")
 
@@ -626,9 +626,5 @@ class BaseNowPlayingDisplay:
 
             self.fade_overlay.set_alpha(int(self.fade_alpha))
             self.screen.blit(self.fade_overlay, (0, 0))
-
-        # --- SOFTWARE 180 DEGREE FLIP HACK ---
-        flipped_screen = pygame.transform.flip(self.screen, True, True)
-        self.hardware_screen.blit(flipped_screen, (0, 0))
 
         pygame.display.flip()
