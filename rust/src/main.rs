@@ -1,0 +1,66 @@
+//! Now Playing — Phase 1 Rust display daemon entrypoint.
+
+mod config;
+mod ipc;
+mod protocol;
+mod wifi;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+use signal_hook::consts::SIGTERM;
+use signal_hook::flag;
+use tracing::info;
+
+use crate::config::Config;
+use crate::protocol::DisplayMessage;
+use crate::wifi::WifiStatus;
+
+fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let repo_root = std::env::current_dir()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let config = Config::from_repo_root(repo_root);
+    info!(
+        socket = %config.socket_path.display(),
+        cache = %config.album_cache_dir.display(),
+        resources = %config.resources_dir.display(),
+        target_fps = config.target_fps,
+        "Starting now-playing-rs (Phase 1 skeleton)"
+    );
+
+    let running = Arc::new(AtomicBool::new(true));
+    flag::register(SIGTERM, Arc::clone(&running))?;
+
+    let (tx, rx) = mpsc::channel::<DisplayMessage>();
+    ipc::spawn_ipc_server(&config.socket_path, tx)?;
+
+    let wifi = WifiStatus::read();
+    info!(
+        connected = wifi.connected,
+        bars = wifi.bars,
+        "Initial Wi-Fi status"
+    );
+
+    while running.load(Ordering::Relaxed) {
+        while let Ok(msg) = rx.try_recv() {
+            info!(?msg, "Received IPC message");
+        }
+        std::thread::sleep(Duration::from_millis(16));
+    }
+
+    info!("SIGTERM received; shutting down cleanly");
+    Ok(())
+}
