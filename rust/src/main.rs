@@ -3,12 +3,17 @@
 mod config;
 mod ipc;
 mod protocol;
+#[cfg(feature = "kmsdrm")]
+mod renderer;
 mod wifi;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+#[cfg(not(feature = "kmsdrm"))]
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::sync::Arc;
+#[cfg(not(feature = "kmsdrm"))]
 use std::time::Duration;
 
 use anyhow::Result;
@@ -54,11 +59,19 @@ fn main() -> Result<()> {
         "Initial Wi-Fi status"
     );
 
-    while running.load(Ordering::Relaxed) {
-        while let Ok(msg) = rx.try_recv() {
-            info!(?msg, "Received IPC message");
+    #[cfg(feature = "kmsdrm")]
+    {
+        renderer::run_gles2_loop(rx, running)?;
+    }
+
+    #[cfg(not(feature = "kmsdrm"))]
+    {
+        while running.load(Ordering::Relaxed) {
+            while let Ok(msg) = rx.try_recv() {
+                info!(?msg, "Received IPC message");
+            }
+            std::thread::sleep(Duration::from_millis(16));
         }
-        std::thread::sleep(Duration::from_millis(16));
     }
 
     info!("SIGTERM received; shutting down cleanly");
