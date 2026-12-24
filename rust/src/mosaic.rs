@@ -127,6 +127,11 @@ impl MosaicState {
                     t.vy = -t.vy;
                     t.y = t.y.clamp(0.12, 0.88);
                 }
+                // Keep mosaic tiles clear of the top-right Wi-Fi indicator.
+                if t.x > 0.82 && t.y < 0.18 {
+                    t.vx = -t.vx.abs();
+                    t.vy = t.vy.abs();
+                }
 
                 let fade_in = (t.age / fade_dur).clamp(0.0, 1.0);
                 let fade_out = ((t.lifetime - t.age) / fade_dur).clamp(0.0, 1.0);

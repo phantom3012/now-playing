@@ -10,7 +10,7 @@
 //!   refresh spinner), album sleeve, drop shadow, glow halo, text, clock,
 //!   mosaic tiles, and the top-right Wi-Fi indicator.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
@@ -23,7 +23,7 @@ use glow::HasContext;
 use sdl2::event::Event;
 use sdl2::keyboard::Keycode;
 use sdl2::video::{GLProfile, SwapInterval};
-use signal_hook::consts::SIGTERM;
+use signal_hook::consts::{SIGTERM, SIGUSR1};
 use signal_hook::flag;
 use tracing::{info, warn};
 
@@ -116,11 +116,13 @@ const QUAD_VERT_SRC: &str = r"#version 100
 attribute vec2 a_pos;
 uniform vec4 u_rect;    // (center_x, center_y, half_w, half_h) in NDC
 uniform vec2 u_rot;     // (cos(angle), sin(angle))
+uniform vec2 u_u_range; // (u_min, u_max) horizontal texture sub-range
 uniform float u_aspect; // width / height
 varying vec2 v_uv;
 void main() {
     // Flip V so row 0 of top-down RGBA images renders at the top edge.
-    v_uv = vec2(a_pos.x * 0.5 + 0.5, 0.5 - a_pos.y * 0.5);
+    float tx = a_pos.x * 0.5 + 0.5;
+    v_uv = vec2(mix(u_u_range.x, u_u_range.y, tx), 0.5 - a_pos.y * 0.5);
     vec2 local = a_pos * u_rect.zw;
     vec2 px = vec2(local.x * u_aspect, local.y);
     vec2 rot = vec2(px.x * u_rot.x - px.y * u_rot.y,
@@ -285,6 +287,7 @@ struct GpuState {
     quad_program: glow::Program,
     quad_u_rect: Option<glow::UniformLocation>,
     quad_u_rot: Option<glow::UniformLocation>,
+    quad_u_u_range: Option<glow::UniformLocation>,
     quad_u_aspect: Option<glow::UniformLocation>,
     quad_u_tex: Option<glow::UniformLocation>,
     quad_u_color: Option<glow::UniformLocation>,
@@ -300,6 +303,7 @@ struct GpuState {
     meta_tex: Option<TexAsset>,
     status_tex: Option<TexAsset>,
     status_sub_tex: Option<TexAsset>,
+    spinner_text_tex: Option<TexAsset>,
     clock_tex: Option<TexAsset>,
     date_tex: Option<TexAsset>,
     mosaic_cache: HashMap<usize, glow::Texture>,
@@ -410,6 +414,7 @@ impl GpuState {
             let grad_u_tex = gl.get_uniform_location(grad_program, "u_grad_tex");
             let quad_u_rect = gl.get_uniform_location(quad_program, "u_rect");
             let quad_u_rot = gl.get_uniform_location(quad_program, "u_rot");
+            let quad_u_u_range = gl.get_uniform_location(quad_program, "u_u_range");
             let quad_u_aspect = gl.get_uniform_location(quad_program, "u_aspect");
             let quad_u_tex = gl.get_uniform_location(quad_program, "u_tex");
             let quad_u_color = gl.get_uniform_location(quad_program, "u_color");
@@ -426,6 +431,7 @@ impl GpuState {
                 quad_program,
                 quad_u_rect,
                 quad_u_rot,
+                quad_u_u_range,
                 quad_u_aspect,
                 quad_u_tex,
                 quad_u_color,
@@ -441,6 +447,7 @@ impl GpuState {
                 meta_tex: None,
                 status_tex: None,
                 status_sub_tex: None,
+                spinner_text_tex: None,
                 clock_tex: None,
                 date_tex: None,
                 mosaic_cache: HashMap::new(),
@@ -557,12 +564,25 @@ impl GpuState {
         angle_rad: f32,
         color: (f32, f32, f32, f32),
     ) {
+        self.draw_quad_uv(tex, rect, angle_rad, color, (0.0, 1.0));
+    }
+
+    fn draw_quad_uv(
+        &self,
+        tex: glow::Texture,
+        rect: (f32, f32, f32, f32),
+        angle_rad: f32,
+        color: (f32, f32, f32, f32),
+        u_range: (f32, f32),
+    ) {
         unsafe {
             self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
             self.gl
                 .uniform_4_f32(self.quad_u_rect.as_ref(), rect.0, rect.1, rect.2, rect.3);
             self.gl
                 .uniform_2_f32(self.quad_u_rot.as_ref(), angle_rad.cos(), angle_rad.sin());
+            self.gl
+                .uniform_2_f32(self.quad_u_u_range.as_ref(), u_range.0, u_range.1);
             self.gl.uniform_4_f32(
                 self.quad_u_color.as_ref(),
                 color.0,
@@ -572,6 +592,43 @@ impl GpuState {
             );
             self.gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
         }
+    }
+
+    /// Draws a horizontally clipped shadowed quad strictly within `[clip_left, clip_right]`,
+    /// avoiding `VideoCore` IV guard-band / off-screen vertex clipping artifacts.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_shadowed_quad_clipped(
+        &self,
+        tex: glow::Texture,
+        center_x: f32,
+        center_y: f32,
+        half_w: f32,
+        half_h: f32,
+        alpha: f32,
+        clip_left: f32,
+        clip_right: f32,
+    ) {
+        let draw_one = |cx: f32, cy: f32, color: (f32, f32, f32, f32)| {
+            let full_l = cx - half_w;
+            let full_r = cx + half_w;
+            let vis_l = full_l.max(clip_left);
+            let vis_r = full_r.min(clip_right);
+            if vis_r <= vis_l || half_w <= 0.0 {
+                return;
+            }
+            let span = full_r - full_l;
+            let u0 = (vis_l - full_l) / span;
+            let u1 = (vis_r - full_l) / span;
+            let c_mid = f32::midpoint(vis_l, vis_r);
+            let h_mid = (vis_r - vis_l) * 0.5;
+            self.draw_quad_uv(tex, (c_mid, cy, h_mid, half_h), 0.0, color, (u0, u1));
+        };
+        draw_one(
+            center_x + 0.0025,
+            center_y - 0.0055,
+            (0.0, 0.0, 0.0, alpha * 0.65),
+        );
+        draw_one(center_x, center_y, (1.0, 1.0, 1.0, alpha));
     }
 
     fn draw_shadowed_quad(
@@ -639,19 +696,6 @@ impl GpuState {
             0.0
         };
 
-        if needs_scroll {
-            #[allow(clippy::cast_possible_truncation)]
-            let scissor_x = ((f64::from(left_x) * 0.5 + 0.5) * win_w).floor() as i32;
-            #[allow(clippy::cast_possible_truncation)]
-            let scissor_w = ((f64::from(max_ndc_w) * 0.5) * win_w).ceil() as i32;
-            unsafe {
-                self.gl.enable(glow::SCISSOR_TEST);
-                let sx = scissor_x.max(0);
-                let sw = scissor_w.max(1).min((self.width - sx).max(1));
-                self.gl.scissor(sx, 0, sw, self.height.max(1));
-            }
-        }
-
         for &(asset_opt, center_y, alpha) in items {
             let Some(asset) = asset_opt else {
                 continue;
@@ -674,20 +718,37 @@ impl GpuState {
                 );
             } else {
                 let cycle_px = w_px + gap_px;
-                let item_offset_px = global_offset_px.max(-cycle_px);
+                let item_offset_px = global_offset_px.max(-cycle_px).round();
                 #[allow(clippy::cast_possible_truncation)]
                 let offset_ndc = (f64::from(item_offset_px) * 2.0 / win_w) as f32;
                 #[allow(clippy::cast_possible_truncation)]
                 let cycle_ndc = (f64::from(cycle_px) * 2.0 / win_w) as f32;
-                let x1 = left_x + offset_ndc + half_w;
-                self.draw_shadowed_quad(asset.tex, x1, center_y, half_w, half_h, alpha);
-                self.draw_shadowed_quad(asset.tex, x1 + cycle_ndc, center_y, half_w, half_h, alpha);
-            }
-        }
-
-        if needs_scroll {
-            unsafe {
-                self.gl.disable(glow::SCISSOR_TEST);
+                #[allow(clippy::cast_possible_truncation)]
+                let x1 = ((f64::from(left_x) * 0.5 + 0.5) * win_w).round() as f32 * 2.0
+                    / (win_w as f32)
+                    - 1.0
+                    + offset_ndc
+                    + half_w;
+                self.draw_shadowed_quad_clipped(
+                    asset.tex,
+                    x1,
+                    center_y,
+                    half_w,
+                    half_h,
+                    alpha,
+                    left_x,
+                    right_limit_x,
+                );
+                self.draw_shadowed_quad_clipped(
+                    asset.tex,
+                    x1 + cycle_ndc,
+                    center_y,
+                    half_w,
+                    half_h,
+                    alpha,
+                    left_x,
+                    right_limit_x,
+                );
             }
         }
     }
@@ -715,6 +776,50 @@ impl GpuState {
             self.gl.uniform_1_i32(self.grad_u_tex.as_ref(), 0);
             self.gl.uniform_1_f32(self.grad_u_osc.as_ref(), osc);
             self.gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        }
+    }
+
+    /// Captures the current GLES2 backbuffer and writes it to `path` as PNG.
+    fn save_screenshot(&self, path: &Path) {
+        let Ok(w) = usize::try_from(self.width) else {
+            return;
+        };
+        let Ok(h) = usize::try_from(self.height) else {
+            return;
+        };
+        if w == 0 || h == 0 {
+            return;
+        }
+        let row_bytes = w * 4;
+        let mut raw = vec![0_u8; row_bytes * h];
+        unsafe {
+            self.gl.read_pixels(
+                0,
+                0,
+                self.width,
+                self.height,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut raw)),
+            );
+        }
+        let mut flipped = vec![0_u8; row_bytes * h];
+        for y in 0..h {
+            let src_start = (h - 1 - y) * row_bytes;
+            let dst_start = y * row_bytes;
+            flipped[dst_start..dst_start + row_bytes]
+                .copy_from_slice(&raw[src_start..src_start + row_bytes]);
+        }
+        if let Err(err) = image::save_buffer(
+            path,
+            &flipped,
+            self.width.cast_unsigned(),
+            self.height.cast_unsigned(),
+            image::ColorType::Rgba8,
+        ) {
+            warn!(error = %err, path = %path.display(), "failed to save screenshot");
+        } else {
+            info!(path = %path.display(), width = self.width, height = self.height, "saved screenshot");
         }
     }
 
@@ -851,6 +956,9 @@ impl GpuState {
                 p.spinner_angle,
                 (1.0, 1.0, 1.0, 0.85),
             );
+            if let Some(ref digit) = self.spinner_text_tex {
+                self.draw_text_centered_shadowed(digit, 0.90, 0.84, 0.95);
+            }
         }
     }
 
@@ -910,6 +1018,7 @@ impl Drop for GpuState {
                 self.meta_tex.take(),
                 self.status_tex.take(),
                 self.status_sub_tex.take(),
+                self.spinner_text_tex.take(),
                 self.clock_tex.take(),
                 self.date_tex.take(),
             ]
@@ -1002,8 +1111,12 @@ struct SceneController {
     fade_progress: f32,
     pending_msg: Option<DisplayMessage>,
     theme: ThemeColors,
-    status_theme_idx: usize,
+    recent_themes: VecDeque<ThemeColors>,
+    last_status_theme_idx: usize,
     last_status_text: String,
+    retry_text: String,
+    retry_dirty: bool,
+    rng_state: u64,
     target_rms: f32,
     smooth_rms: f32,
     refreshing: bool,
@@ -1012,14 +1125,22 @@ struct SceneController {
 
 impl SceneController {
     fn new() -> Self {
+        let mut recent_themes = VecDeque::with_capacity(20);
+        for t in &STATUS_THEMES {
+            recent_themes.push_back(t.clone());
+        }
         Self {
             mode: ViewMode::Clock,
             fade_state: FadeState::None,
             fade_progress: 0.0,
             pending_msg: None,
             theme: STATUS_THEMES[0].clone(),
-            status_theme_idx: 0,
+            recent_themes,
+            last_status_theme_idx: 0,
             last_status_text: String::new(),
+            retry_text: String::new(),
+            retry_dirty: false,
+            rng_state: 0xD1B5_4A32_D192_ED03,
             target_rms: 0.0,
             smooth_rms: 0.0,
             refreshing: false,
@@ -1027,10 +1148,45 @@ impl SceneController {
         }
     }
 
+    fn pick_random_status_theme(&mut self) -> ThemeColors {
+        let len = self.recent_themes.len();
+        if len == 0 {
+            return STATUS_THEMES[0].clone();
+        }
+        // Simple xorshift64 pseudo-random picker avoiding back-to-back repeats.
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = x;
+        let mut idx = usize::try_from(x % (len as u64)).unwrap_or(0);
+        if len > 1 && idx == self.last_status_theme_idx {
+            idx = (idx + 1) % len;
+        }
+        self.last_status_theme_idx = idx;
+        self.recent_themes[idx].clone()
+    }
+
+    fn record_album_theme(&mut self, theme: &ThemeColors) {
+        if self.recent_themes.iter().any(|t| t == theme) {
+            return;
+        }
+        if self.recent_themes.len() >= 20 {
+            self.recent_themes.pop_front();
+        }
+        self.recent_themes.push_back(theme.clone());
+    }
+
     fn ingest(&mut self, msg: DisplayMessage) {
         match msg {
             DisplayMessage::Rms { level } => self.target_rms = level.clamp(0.0, 1.0),
-            DisplayMessage::Refreshing { active, .. } => self.refreshing = active,
+            DisplayMessage::Refreshing { active, retry_text } => {
+                self.refreshing = active;
+                if self.retry_text != retry_text {
+                    self.retry_text = retry_text;
+                    self.retry_dirty = true;
+                }
+            }
             DisplayMessage::Clock => {
                 if self.mode != ViewMode::Clock || self.pending_msg.is_some() {
                     self.queue_fade(DisplayMessage::Clock);
@@ -1099,8 +1255,7 @@ impl SceneController {
             }
             DisplayMessage::Status { message, .. } => {
                 if self.mode == ViewMode::Clock {
-                    self.status_theme_idx = (self.status_theme_idx + 1) % STATUS_THEMES.len();
-                    self.theme = STATUS_THEMES[self.status_theme_idx].clone();
+                    self.theme = self.pick_random_status_theme();
                     gpu.update_gradient(&self.theme);
                 }
                 self.mode = ViewMode::Status;
@@ -1127,6 +1282,7 @@ impl SceneController {
                 cover_art_path,
                 theme: next_theme,
             } => {
+                self.record_album_theme(&next_theme);
                 self.theme = next_theme;
                 gpu.update_gradient(&self.theme);
                 gpu.update_cover(cover_art_path.as_deref());
@@ -1155,6 +1311,15 @@ impl SceneController {
     }
 }
 
+/// Registers `SIGTERM` (shutdown) and `SIGUSR1` (one-shot PNG frame capture).
+fn register_signals(shutdown: &Arc<AtomicBool>) -> Result<Arc<AtomicBool>> {
+    flag::register(SIGTERM, Arc::clone(shutdown)).context("failed to register SIGTERM handler")?;
+    let screenshot_requested = Arc::new(AtomicBool::new(false));
+    flag::register(SIGUSR1, Arc::clone(&screenshot_requested))
+        .context("failed to register SIGUSR1 handler")?;
+    Ok(screenshot_requested)
+}
+
 /// Runs the full Phase 1 native-resolution GLES2 render loop until `shutdown` is `true`.
 pub fn run_gles2_loop(
     config: &Config,
@@ -1175,7 +1340,7 @@ pub fn run_gles2_loop(
     let mut events = sdl
         .event_pump()
         .map_err(|e| anyhow!("event_pump failed: {e}"))?;
-    flag::register(SIGTERM, Arc::clone(shutdown)).context("failed to register SIGTERM handler")?;
+    let screenshot_requested = register_signals(shutdown)?;
 
     let start = Instant::now();
     let mut last_frame = Instant::now();
@@ -1206,7 +1371,23 @@ pub fn run_gles2_loop(
             wifi_timer = now;
         }
 
-        refresh_clock_textures(&mut gpu, text_renderer.as_ref(), &mut last_minute);
+        refresh_clock_textures(
+            &mut gpu,
+            text_renderer.as_ref(),
+            &ctrl.theme,
+            &mut last_minute,
+        );
+        if ctrl.retry_dirty {
+            if let Some(ref tr) = text_renderer {
+                let tex = if ctrl.retry_text.is_empty() {
+                    None
+                } else {
+                    tr.rasterize_line(&ctrl.retry_text, 28.0, [255, 255, 255])
+                };
+                GpuState::replace_tex_asset(&gpu.gl, &mut gpu.spinner_text_tex, tex);
+            }
+            ctrl.retry_dirty = false;
+        }
 
         let alpha_step = if ctrl.target_rms > ctrl.smooth_rms {
             0.30
@@ -1237,6 +1418,9 @@ pub fn run_gles2_loop(
             mosaic: &mosaic,
         };
         gpu.draw_scene(&scene);
+        if screenshot_requested.swap(false, Ordering::Relaxed) {
+            gpu.save_screenshot(Path::new("/tmp/frame.png"));
+        }
         window.gl_swap_window();
 
         frame_count += 1;
@@ -1272,6 +1456,7 @@ fn poll_should_quit(events: &mut sdl2::EventPump) -> bool {
 fn refresh_clock_textures(
     gpu: &mut GpuState,
     text_renderer: Option<&TextRenderer>,
+    theme: &ThemeColors,
     last_minute: &mut String,
 ) {
     let dt_now = Local::now();
@@ -1281,7 +1466,10 @@ fn refresh_clock_textures(
     }
     if let Some(tr) = text_renderer {
         let date_str = dt_now.format("%A, %B %-d").to_string();
-        let clk = tr.rasterize_line(&minute_key, 220.0, [242, 244, 248]);
+        let mut clk = tr.rasterize_line(&minute_key, 220.0, [242, 244, 248]);
+        if let Some(ref mut r) = clk {
+            crate::text::apply_vertical_gradient(r, theme.primary, theme.secondary);
+        }
         let dt_tex = tr.rasterize_line(&date_str, 58.0, [234, 238, 246]);
         GpuState::replace_tex_asset(&gpu.gl, &mut gpu.clock_tex, clk);
         GpuState::replace_tex_asset(&gpu.gl, &mut gpu.date_tex, dt_tex);
