@@ -30,7 +30,7 @@ optional = true
 [dependencies.image]
 version = "0.25"
 default-features = false
-features = ["png"]
+features = ["png", "jpeg"]
 optional = true
 
 [dependencies.fontdue]

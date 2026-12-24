@@ -290,6 +290,7 @@ struct SceneParams<'a> {
     refreshing: bool,
     has_track: bool,
     jiggle_ndc: (f32, f32),
+    track_elapsed_s: f32,
     mosaic: &'a MosaicState,
 }
 
@@ -545,17 +546,112 @@ impl GpuState {
         }
     }
 
-    fn draw_text_left(&self, asset: &TexAsset, left_x: f32, center_y: f32, alpha: f32) {
+    /// Exact Rust port of Python's `SyncedScrollGroup` continuous wrap-around marquee.
+    fn draw_text_group_synced(
+        &self,
+        items: &[(Option<&TexAsset>, f32, f32)],
+        left_x: f32,
+        right_limit_x: f32,
+        track_elapsed_s: f32,
+    ) {
+        let win_w = f64::from(self.width.max(1));
+        let win_h = f64::from(self.height.max(1));
+        let max_ndc_w = (right_limit_x - left_x).max(0.05);
         #[allow(clippy::cast_possible_truncation)]
-        let half_w = (f64::from(asset.width) / f64::from(self.width.max(1))) as f32;
-        #[allow(clippy::cast_possible_truncation)]
-        let half_h = (f64::from(asset.height) / f64::from(self.height.max(1))) as f32;
-        self.draw_quad(
-            asset.tex,
-            (left_x + half_w, center_y, half_w, half_h),
-            0.0,
-            (1.0, 1.0, 1.0, alpha),
-        );
+        let max_w_px = (f64::from(max_ndc_w) * 0.5 * win_w) as f32;
+        let gap_px = 150.0_f32;
+        let speed_px_per_s = 300.0_f32; // matches Python `speed=5` px/frame @ 60 FPS
+        let pause_s = 0.5_f32; // matches Python `pause_duration=30` frames @ 60 FPS
+
+        let mut max_overflow_cycle_px = 0.0_f32;
+        for (asset_opt, _, _) in items {
+            if let Some(asset) = asset_opt {
+                #[allow(clippy::cast_possible_truncation)]
+                let w_px = f64::from(asset.width) as f32;
+                if w_px > max_w_px {
+                    max_overflow_cycle_px = max_overflow_cycle_px.max(w_px + gap_px);
+                }
+            }
+        }
+
+        let needs_scroll = max_overflow_cycle_px > 0.0;
+        let global_offset_px = if needs_scroll {
+            let scroll_s = max_overflow_cycle_px / speed_px_per_s;
+            let cycle_s = pause_s + scroll_s;
+            let phase = track_elapsed_s.rem_euclid(cycle_s);
+            if phase < pause_s {
+                0.0
+            } else {
+                -((phase - pause_s) * speed_px_per_s)
+            }
+        } else {
+            0.0
+        };
+
+        if needs_scroll {
+            #[allow(clippy::cast_possible_truncation)]
+            let scissor_x = ((f64::from(left_x) * 0.5 + 0.5) * win_w).floor() as i32;
+            #[allow(clippy::cast_possible_truncation)]
+            let scissor_w = ((f64::from(max_ndc_w) * 0.5) * win_w).ceil() as i32;
+            unsafe {
+                self.gl.enable(glow::SCISSOR_TEST);
+                self.gl
+                    .scissor(scissor_x.max(0), 0, scissor_w.max(1), self.height.max(1));
+            }
+        }
+
+        for &(asset_opt, center_y, alpha) in items {
+            let Some(asset) = asset_opt else {
+                continue;
+            };
+            #[allow(clippy::cast_possible_truncation)]
+            let w_px = f64::from(asset.width) as f32;
+            #[allow(clippy::cast_possible_truncation)]
+            let half_w = (f64::from(asset.width) / win_w) as f32;
+            #[allow(clippy::cast_possible_truncation)]
+            let half_h = (f64::from(asset.height) / win_h) as f32;
+
+            if w_px <= max_w_px {
+                self.draw_quad(
+                    asset.tex,
+                    (left_x + half_w, center_y, half_w, half_h),
+                    0.0,
+                    (1.0, 1.0, 1.0, alpha),
+                );
+            } else {
+                let cycle_px = w_px + gap_px;
+                // Anchor shorter scrolling lines at `left_x` once their own cycle finishes.
+                let item_offset_px = global_offset_px.max(-cycle_px);
+                #[allow(clippy::cast_possible_truncation)]
+                let offset_ndc = (f64::from(item_offset_px) * 2.0 / win_w) as f32;
+                #[allow(clippy::cast_possible_truncation)]
+                let cycle_ndc = (f64::from(cycle_px) * 2.0 / win_w) as f32;
+
+                self.draw_quad(
+                    asset.tex,
+                    (left_x + offset_ndc + half_w, center_y, half_w, half_h),
+                    0.0,
+                    (1.0, 1.0, 1.0, alpha),
+                );
+                self.draw_quad(
+                    asset.tex,
+                    (
+                        left_x + offset_ndc + cycle_ndc + half_w,
+                        center_y,
+                        half_w,
+                        half_h,
+                    ),
+                    0.0,
+                    (1.0, 1.0, 1.0, alpha),
+                );
+            }
+        }
+
+        if needs_scroll {
+            unsafe {
+                self.gl.disable(glow::SCISSOR_TEST);
+            }
+        }
     }
 
     fn draw_text_centered(
@@ -703,15 +799,13 @@ impl GpuState {
         }
 
         let text_x = sleeve_x + sleeve_half_w + 0.09;
-        if let Some(ref title) = self.title_tex {
-            self.draw_text_left(title, text_x, 0.14, alpha);
-        }
-        if let Some(ref artist) = self.artist_tex {
-            self.draw_text_left(artist, text_x, -0.02, alpha * 0.92);
-        }
-        if let Some(ref meta) = self.meta_tex {
-            self.draw_text_left(meta, text_x, -0.15, alpha * 0.72);
-        }
+        let text_right = 0.93_f32;
+        let items = [
+            (self.title_tex.as_ref(), 0.14, alpha),
+            (self.artist_tex.as_ref(), -0.02, alpha * 0.92),
+            (self.meta_tex.as_ref(), -0.15, alpha * 0.78),
+        ];
+        self.draw_text_group_synced(&items, text_x, text_right, p.track_elapsed_s);
 
         if p.refreshing {
             let spinner_half_h = 0.048_f32;
@@ -901,6 +995,7 @@ pub fn run_gles2_loop(
     let mut target_clock = 1.0_f32;
     let mut has_track = false;
     let mut refreshing = false;
+    let mut track_started = Instant::now();
     let mut last_minute = String::new();
 
     while !shutdown.load(Ordering::Relaxed) {
@@ -923,6 +1018,7 @@ pub fn run_gles2_loop(
                 &mut has_track,
                 &mut refreshing,
                 &mut status_theme_idx,
+                &mut track_started,
             );
         }
 
@@ -958,6 +1054,7 @@ pub fn run_gles2_loop(
                 (elapsed_s * 0.03).sin() * 0.025,
                 (elapsed_s * 0.02).cos() * 0.020,
             ),
+            track_elapsed_s: track_started.elapsed().as_secs_f32(),
             mosaic: &mosaic,
         };
         gpu.draw_scene(&scene);
@@ -991,6 +1088,7 @@ fn handle_message(
     has_track: &mut bool,
     refreshing: &mut bool,
     status_theme_idx: &mut usize,
+    track_started: &mut Instant,
 ) {
     match msg {
         DisplayMessage::Track {
@@ -1021,6 +1119,7 @@ fn handle_message(
             *has_track = true;
             *refreshing = false;
             *target_clock = 0.0;
+            *track_started = Instant::now();
         }
         DisplayMessage::Clock => {
             *target_clock = 1.0;

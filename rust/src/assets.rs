@@ -311,8 +311,12 @@ pub fn apply_rounded_corners(pixels: &mut [u8], size: u32, radius_frac: f32) {
 /// Loads a PNG image from disk, resizes to a square `target_size x target_size`
 /// RGBA buffer, and optionally applies rounded corners.
 pub fn load_album_png(path: &Path, target_size: u32, rounded: bool) -> Result<Vec<u8>> {
-    let img = image::open(path)
-        .with_context(|| format!("failed to open album image {}", path.display()))?;
+    let img = image::ImageReader::open(path)
+        .with_context(|| format!("failed to open album image {}", path.display()))?
+        .with_guessed_format()
+        .with_context(|| format!("failed to detect format for {}", path.display()))?
+        .decode()
+        .with_context(|| format!("failed to decode album image {}", path.display()))?;
     let resized = img
         .resize_exact(target_size, target_size, FilterType::Triangle)
         .to_rgba8();
