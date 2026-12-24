@@ -1470,7 +1470,10 @@ fn refresh_clock_textures(
         if let Some(ref mut r) = clk {
             crate::text::apply_vertical_gradient(r, theme.primary, theme.secondary);
         }
-        let dt_tex = tr.rasterize_line(&date_str, 58.0, [234, 238, 246]);
+        let mut dt_tex = tr.rasterize_line(&date_str, 58.0, [234, 238, 246]);
+        if let Some(ref mut r) = dt_tex {
+            crate::text::apply_vertical_gradient(r, theme.primary, theme.secondary);
+        }
         GpuState::replace_tex_asset(&gpu.gl, &mut gpu.clock_tex, clk);
         GpuState::replace_tex_asset(&gpu.gl, &mut gpu.date_tex, dt_tex);
     }
