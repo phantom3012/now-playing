@@ -1,9 +1,7 @@
 import asyncio
 import io
 import wave
-import os
 import subprocess
-import math
 import time
 import threading
 from collections import deque
@@ -27,20 +25,20 @@ class NowPlayingRecognizer:
         """Initializes the ML Detector, Shazam client, and Native ALSA Hardware."""
         logger.info("Initializing NowPlayingRecognizer...")
         self.record_seconds = record_seconds
-        
+
         # INCREASE THIS VALUE to digitally boost microphone gain (e.g., 2.0 = 200% volume)
         self.software_gain = software_gain
-        
+
         # --- MIC DEBUGGING TOGGLE ---
         # Set to True to write the last-captured audio to 'debug_mic.wav'
         self.debug_mic = False
-        
+
         self.channels = 1
         self.sample_width = 2  # 16-bit PCM is 2 bytes
-        
+
         self.detector = MusicDetector()
         self.shazam = Shazam()
-        
+
         # Completely bypass PyAudio. Hook directly into the OS kernel device strings.
         self.hw_device = self._auto_detect_alsa_mic()
 
@@ -117,13 +115,13 @@ class NowPlayingRecognizer:
                         card = line.split("card ")[1].split(":")[0]
                         dev = line.split("device ")[1].split(":")[0]
                         hw_string = f"plughw:{card},{dev}"
-                        
+
                         dev_name = line.split(":")[1].split(",")[0].strip()
                         logger.success(f"Auto-selected Native ALSA Microphone: {hw_string} ({dev_name})")
                         return hw_string
                     except IndexError:
                         continue
-                        
+
             # Safe Fallback: Grab the very first capture card available if no USB matches
             for line in output.split('\n'):
                 if "card" in line:
@@ -137,7 +135,7 @@ class NowPlayingRecognizer:
                         continue
         except Exception as e:
             logger.warning(f"Could not scan ALSA devices: {e}")
-        
+
         logger.warning("Falling back to ALSA 'default' capture device.")
         return "default"
 
@@ -176,13 +174,13 @@ class NowPlayingRecognizer:
     async def check_for_music(self):
         """Silently captures a short sample to locally check for music presence."""
         loop = asyncio.get_running_loop()
-        
+
         # Offload blocking OS call to a background thread.
         raw_audio, actual_rate = await loop.run_in_executor(None, self._record_raw_audio, 4)
-        
+
         if not raw_audio:
             return False, None, None
-            
+
         # Call YAMNet model locally
         is_music = await loop.run_in_executor(None, self.detector.is_music_playing, raw_audio, actual_rate)
         return is_music, raw_audio, actual_rate
@@ -195,7 +193,7 @@ class NowPlayingRecognizer:
 
         retry_count = 0
         loop = asyncio.get_running_loop()
-        
+
         while retry_count <= max_retries:
             try:
                 if retry_count == 0:
@@ -209,16 +207,16 @@ class NowPlayingRecognizer:
                 else:
                     logger.info(f"Recording segment for recognition... Retry {retry_count}/{max_retries}")
                     raw_audio, actual_rate = await loop.run_in_executor(None, self._record_raw_audio, self.record_seconds)
-                    
+
                 if not raw_audio:
                     error_state = {'is_recognized': False, 'error': 'Mic Error'}
                     audio_utils.dump_metadata_json(error_state, filepath=paths.NOW_PLAYING_JSON)
-                    
+
                     if retry_count >= max_retries:
                         logger.error(f"Microphone Error. Stopping after {max_retries} retries.")
                         update_status(f"Microphone Error. Stopping after {max_retries} retries.", fade=False)
                         return error_state
-                        
+
                     retry_count += 1
                     logger.warning(f"Microphone Error. Retrying... ({retry_count}/{max_retries})")
                     update_status(f"Microphone Error. Retrying... ({retry_count}/{max_retries})", fade=False)
@@ -231,10 +229,10 @@ class NowPlayingRecognizer:
                 # 3. Query Shazam APIs asynchronously
                 logger.info("Querying Shazam Cloud...")
                 result = await self.shazam.recognize(wav_bytes)
-                
+
                 audio_utils.dump_metadata_json(result, filepath=paths.NOW_PLAYING_JSON)
                 parsed_result = audio_utils.parse_shazam_metadata(result)
-                
+
                 if parsed_result.get('is_recognized'):
                     logger.success("Shazam cloud match found!")
                     return parsed_result
@@ -243,24 +241,24 @@ class NowPlayingRecognizer:
                         logger.warning(f"Nothing recognized after {max_retries} retries.")
                         update_status(f"Nothing recognized after {max_retries} retries.", fade=False)
                         return parsed_result
-                    
+
                     retry_count += 1
                     logger.info(f"Nothing recognized, retrying... ({retry_count}/{max_retries})")
                     update_status(f"Nothing recognized, retrying... ({retry_count}/{max_retries})", fade=False)
-            
+
             except asyncio.TimeoutError:
                 error_state = {'is_recognized': False, 'error': 'Timeout'}
                 audio_utils.dump_metadata_json(error_state, filepath=paths.NOW_PLAYING_JSON)
-                
+
                 if retry_count >= max_retries:
                     logger.error(f"Recognition timed out after {max_retries} retries.")
                     update_status(f"Recognition timed out after {max_retries} retries.", fade=False)
                     return error_state
-                
+
                 retry_count += 1
                 logger.warning(f"Timeout! Retrying... ({retry_count}/{max_retries})")
                 update_status(f"Timeout! Retrying... ({retry_count}/{max_retries})", fade=False)
-                
+
             except Exception as e:
                 error_state = {'is_recognized': False, 'error': str(e)}
                 audio_utils.dump_metadata_json(error_state, filepath=paths.NOW_PLAYING_JSON)

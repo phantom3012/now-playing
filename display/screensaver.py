@@ -13,67 +13,67 @@ class ActiveAlbum:
     """State machine for a single animating album cover on the collage."""
     def __init__(self, image_dict, x, y, max_size, lifespan, screen_w, screen_h):
         self.base_image = image_dict['surface']
-        self.image_path = image_dict['path'] 
+        self.image_path = image_dict['path']
         self.image_hash = image_dict.get('hash')
         self.x = float(x)
         self.y = float(y)
         self.max_size = max_size
         self.lifespan = lifespan
-        
+
         self.screen_w = screen_w
         self.screen_h = screen_h
         self._clock_rect = pygame.Rect(self.screen_w - 470, self.screen_h - 270, 470, 270)
         self._wifi_rect = pygame.Rect(self.screen_w - 120, 0, 120, 100)
-        
+
         self.age = 0.0
         self.state = 'INFLATING'  # INFLATING, HOLDING, DEFLATING, DEAD
         self.scale = 0.0
         self.fade_time = 1.5      # Time in seconds to grow/shrink
-        
+
         # Determine randomized gentle translation speed and angle
         angle = random.uniform(0, 2 * math.pi)
         speed = random.uniform(8.0, 18.0) # Pixels per second (gentle drifting speed)
         self.vx = math.cos(angle) * speed
         self.vy = math.sin(angle) * speed
-        
+
     def update(self, dt):
         """Updates internal scale, translates coordinates, and manages bounds during HOLDING."""
         self.age += dt
-        
+
         if self.state == 'INFLATING':
             self.scale += dt / self.fade_time
             if self.scale >= 1.0:
                 self.scale = 1.0
                 self.state = 'HOLDING'
-                
+
         elif self.state == 'HOLDING':
             # Translate position gently
             new_x = self.x + self.vx * dt
             new_y = self.y + self.vy * dt
-            
+
             # Boundary guard: Keep within screensaver margins (15px padding)
             bounce_x = False
             bounce_y = False
-            
+
             if new_x < 15 or new_x > self.screen_w - self.max_size - 15:
                 bounce_x = True
             if new_y < 15 or new_y > self.screen_h - self.max_size - 15:
                 bounce_y = True
-                
+
             # Anti-Overlap Guards: Keep away from bottom-right clock and top-right Wi-Fi icon
             next_rect = pygame.Rect(new_x, new_y, self.max_size, self.max_size)
             if next_rect.colliderect(self._clock_rect) or next_rect.colliderect(self._wifi_rect):
                 # Reverse both directions if heading into clock space
                 bounce_x = True
                 bounce_y = True
-            
+
             # Apply translations or reverse vectors on bounce
             if bounce_x:
                 self.vx = -self.vx
                 self.x += self.vx * dt
             else:
                 self.x = new_x
-                
+
             if bounce_y:
                 self.vy = -self.vy
                 self.y += self.vy * dt
@@ -83,7 +83,7 @@ class ActiveAlbum:
             # Check if it's time to begin deflating (aging out)
             if self.age >= (self.lifespan - self.fade_time):
                 self.state = 'DEFLATING'
-                
+
         elif self.state == 'DEFLATING':
             self.scale -= dt / self.fade_time
             if self.scale <= 0.0:
@@ -92,22 +92,22 @@ class ActiveAlbum:
 
     def draw(self, surface):
         """Calculates animations and renders the square."""
-        if self.scale <= 0: 
+        if self.scale <= 0:
             return
-            
+
         # Smoothstep algorithm for organic easing (3x^2 - 2x^3)
         s = max(0.0, min(1.0, self.scale))
         smooth_s = s * s * (3 - 2 * s)
-            
+
         current_size = int(self.max_size * smooth_s)
-        if current_size <= 0: 
+        if current_size <= 0:
             return
-            
+
         # Center the coordinate adjustments so it grows from the middle
         offset = (self.max_size - current_size) // 2
         draw_x = int(self.x) + offset
         draw_y = int(self.y) + offset
-        
+
         try:
             if current_size == self.max_size:
                 surface.blit(self.base_image, (draw_x, draw_y))
@@ -126,7 +126,7 @@ class ClockScreensaver:
         self.scale_factor = scale_factor
         self.cache_dir = paths.ALBUM_CACHE_DIR
         os.makedirs(self.cache_dir, exist_ok=True)
-        
+
         # Font safely setup
         try:
             self.clock_font = pygame.font.Font(font_regular, int(80 * scale_factor))
@@ -134,7 +134,7 @@ class ClockScreensaver:
         except Exception:
             self.clock_font = pygame.font.SysFont('sans-serif', int(80 * scale_factor))
             self.date_font = pygame.font.SysFont('sans-serif', int(30 * scale_factor))
-            
+
         self.active_albums = []
         self.cached_images = []
         self._cached_by_path = {}
@@ -143,12 +143,12 @@ class ClockScreensaver:
         self.theme_secondary = (175, 175, 185)
         self._clock_cache_key = None
         self._clock_cache = None
-        
+
         # Grid parameters
-        self.album_size = int(self.height * 0.25) 
+        self.album_size = int(self.height * 0.25)
         self.last_spawn_time = 0
-        self.spawn_interval = 2.0 
-        
+        self.spawn_interval = 2.0
+
         self.last_update_time = time.time()
         self.wifi_connected = False
         self.wifi_bars = 0
@@ -156,7 +156,7 @@ class ClockScreensaver:
         self.wifi_poll_interval = 5.0
         self._wifi_icon_cache = {}
         self.refresh_cache()
-    
+
     def set_theme_colors(self, primary, secondary):
         """Updates the subtle clock gradient colors from the last played track."""
         def _lift(rgb):
@@ -195,7 +195,7 @@ class ClockScreensaver:
 
         available = [img for img in self.cached_images if img.get('hash') not in active_hashes]
         return random.choice(available) if available else None
-    
+
     def refresh_cache(self):
         """Incrementally syncs the history directory into the in-memory surface pool."""
         if not os.path.exists(self.cache_dir):
@@ -237,16 +237,16 @@ class ClockScreensaver:
         # Bounding boxes for bottom-right clock and top-right Wi-Fi icon
         clock_rect = pygame.Rect(self.width - 470, self.height - 270, 470, 270)
         wifi_rect = pygame.Rect(self.width - 120, 0, 120, 100)
-        
+
         for _ in range(50):  # Give up after 50 random attempts to save CPU
             x = random.randint(20, self.width - size - 20)
             y = random.randint(20, self.height - size - 20)
             test_rect = pygame.Rect(x, y, size, size)
-            
+
             # Avoid Clock and Wi-Fi icon
             if test_rect.colliderect(clock_rect) or test_rect.colliderect(wifi_rect):
                 continue
-                
+
             # Avoid other active covers
             overlap = False
             for active in self.active_albums:
@@ -255,30 +255,30 @@ class ClockScreensaver:
                 if test_rect.colliderect(active_rect.inflate(30, 30)):
                     overlap = True
                     break
-                    
+
             if not overlap:
                 return x, y
-                
+
         return None
 
     def _try_spawn(self):
         """Attempts to add a new image to the collage."""
-        if len(self.active_albums) >= 8: 
+        if len(self.active_albums) >= 8:
             return
-            
+
         active_hashes = {album.image_hash for album in self.active_albums if album.image_hash is not None}
         available_images = [img for img in self.cached_images if img.get('hash') not in active_hashes]
-        
+
         if not available_images:
             return
-            
+
         pos = self._get_valid_position(self.album_size)
         if pos:
             x, y = pos
             img_dict = self._draw_from_bag(active_hashes)
             if img_dict is None:
                 return
-            lifespan = random.uniform(11.0, 16.0) 
+            lifespan = random.uniform(11.0, 16.0)
             self.active_albums.append(ActiveAlbum(img_dict, x, y, self.album_size, lifespan, self.width, self.height))
 
     @staticmethod
@@ -436,29 +436,29 @@ class ClockScreensaver:
         now = time.time()
         dt = now - self.last_update_time
         self.last_update_time = now
-        
+
         # Clean, dark background
-        surface.fill((12, 12, 15)) 
-        
+        surface.fill((12, 12, 15))
+
         # Update and prune albums
         for album in self.active_albums[:]:
             album.update(dt)
             if album.state == 'DEAD':
                 self.active_albums.remove(album)
-                
+
         # Spawning mechanism to keep background active
         if self.cached_images:
             while len(self.active_albums) < 5:
                 active_hashes = {album.image_hash for album in self.active_albums if album.image_hash is not None}
                 available_images = [img for img in self.cached_images if img.get('hash') not in active_hashes]
-                
+
                 if not available_images:
                     break
-                    
+
                 pos = self._get_valid_position(self.album_size)
                 if not pos:
                     break
-                    
+
                 x, y = pos
                 img_dict = self._draw_from_bag(active_hashes)
                 if img_dict is None:
@@ -474,6 +474,6 @@ class ClockScreensaver:
         # Render active floating albums
         for album in self.active_albums:
             album.draw(surface)
-                
+
         self._draw_clock(surface, now)
         self._draw_wifi_icon(surface, now)

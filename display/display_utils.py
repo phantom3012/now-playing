@@ -12,7 +12,7 @@ logger = logger_utils.get_logger("DisplayUtils")
 def get_surface_signature(surface):
     """
     Generates a fast, robust visual signature of a Pygame surface.
-    Downscales to 8x8 to compare visual layout regardless of size, 
+    Downscales to 8x8 to compare visual layout regardless of size,
     format, or file name.
     """
     try:
@@ -81,7 +81,7 @@ def avg_color(c1, c2):
 def parse_joecolor(joecolor_str):
     """Parses Apple Music joecolor palette string."""
     colors = {}
-    if not joecolor_str: 
+    if not joecolor_str:
         return colors
     try:
         parts = joecolor_str.split(':')
@@ -117,12 +117,12 @@ def generate_glow_base(width, height):
     """Pre-renders a massive radial gradient for the full-screen pulsing background."""
     radius = int(math.hypot(width // 2, height // 2))
     surface = pygame.Surface((radius * 2, radius * 2), pygame.SRCALPHA)
-    
+
     for i in range(radius, 0, -3):
         falloff = 1 - (i / radius) ** 2.5
         alpha = int(255 * falloff)
         pygame.draw.circle(surface, (180, 190, 210, alpha), (radius, radius), i)
-        
+
     return surface
 
 def create_spinning_vinyl_base(size, bg_color, color_primary, color_secondary):
@@ -130,49 +130,49 @@ def create_spinning_vinyl_base(size, bg_color, color_primary, color_secondary):
     vinyl = pygame.Surface((size, size), pygame.SRCALPHA)
     center = (size // 2, size // 2)
     radius = size // 2
-    
+
     num_peaks = 8
     for angle in range(360):
         rad = math.radians(angle * num_peaks)
         t = (math.sin(rad) + 1.0) / 2.0
-        
+
         r = int(bg_color[0] * (1-t) + color_primary[0] * t)
         g = int(bg_color[1] * (1-t) + color_primary[1] * t)
         b = int(bg_color[2] * (1-t) + color_primary[2] * t)
-        
+
         rad1 = math.radians(angle - 90)
         rad2 = math.radians(angle - 90 + 1.5)
-        
+
         p1 = center
         p2 = (center[0] + radius * math.cos(rad1), center[1] + radius * math.sin(rad1))
         p3 = (center[0] + radius * math.cos(rad2), center[1] + radius * math.sin(rad2))
-        
+
         pygame.draw.polygon(vinyl, (r, g, b, 255), [p1, p2, p3])
 
     mask = pygame.Surface((size, size), pygame.SRCALPHA)
     pygame.draw.circle(mask, (255, 255, 255, 255), center, radius)
     vinyl.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MIN)
     pygame.draw.circle(vinyl, (0, 0, 0, 150), center, radius, width=2)
-        
+
     label_radius = int(radius * 0.35)
     label_surface = pygame.Surface((label_radius * 2, label_radius * 2), pygame.SRCALPHA)
     lbl_center = (label_radius, label_radius)
-    
+
     pygame.draw.circle(label_surface, color_secondary[:3] + (255,), lbl_center, label_radius)
     bottom_rect = pygame.Rect(0, label_radius, label_radius * 2, label_radius)
     pygame.draw.rect(label_surface, bg_color[:3] + (255,), bottom_rect)
-    
+
     stripe_height = int(label_radius * 0.3)
     stripe_rect = pygame.Rect(0, label_radius - (stripe_height // 2), label_radius * 2, stripe_height)
     pygame.draw.rect(label_surface, color_primary[:3] + (255,), stripe_rect)
-    
+
     mask_lbl = pygame.Surface((label_radius * 2, label_radius * 2), pygame.SRCALPHA)
     pygame.draw.circle(mask_lbl, (255, 255, 255, 255), lbl_center, label_radius)
     label_surface.blit(mask_lbl, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
-    
+
     vinyl.blit(label_surface, (center[0] - label_radius, center[1] - label_radius))
     pygame.draw.circle(vinyl, (0, 0, 0, 150), center, label_radius - 2, width=2)
-    
+
     return vinyl
 
 def create_vinyl_overlay(size):
@@ -180,21 +180,21 @@ def create_vinyl_overlay(size):
     overlay = pygame.Surface((size, size), pygame.SRCALPHA)
     center = (size // 2, size // 2)
     radius = size // 2
-    
+
     for r in range(int(radius * 0.35), int(radius * 0.95), 8):
         pygame.draw.circle(overlay, (0, 0, 0, 60), center, r, width=2)
         pygame.draw.circle(overlay, (255, 255, 255, 15), center, r-1, width=1)
-        
+
     pygame.draw.circle(overlay, (0, 0, 0, 80), center, int(radius * 0.8), width=3)
     pygame.draw.circle(overlay, (0, 0, 0, 80), center, int(radius * 0.5), width=2)
-    
+
     mask = pygame.Surface((size, size), pygame.SRCALPHA)
     pygame.draw.circle(mask, (255, 255, 255, 255), center, radius)
     overlay.blit(mask, (0, 0), special_flags=pygame.BLEND_RGBA_MULT)
-    
+
     pygame.draw.circle(overlay, (20, 20, 20, 255), center, int(radius * 0.05))
     pygame.draw.circle(overlay, (0, 0, 0, 255), center, int(radius * 0.05), width=2)
-    
+
     return overlay
 
 def create_circular_shadow(size):
@@ -202,11 +202,11 @@ def create_circular_shadow(size):
     shadow_size = size + 30
     shadow = pygame.Surface((shadow_size, shadow_size), pygame.SRCALPHA)
     center = (shadow_size // 2, shadow_size // 2)
-    
+
     for i in range(15):
         alpha = max(0, 80 - (i * 6))
         pygame.draw.circle(shadow, (0, 0, 0, alpha), center, (size // 2) + i)
-        
+
     return shadow
 
 def create_animated_gradient(width, height, theme_colors):
@@ -269,13 +269,13 @@ def cache_album_art(cache_key, surface, base_dir):
     try:
         cache_dir = os.path.join(base_dir, 'album_cache')
         os.makedirs(cache_dir, exist_ok=True)
-        
+
         safe_key = "".join(c for c in str(cache_key) if c.isalnum())
         if not safe_key:
             safe_key = str(int(time.time()))
-            
+
         file_path = os.path.join(cache_dir, f"{safe_key}.png")
-        
+
         if not os.path.exists(file_path):
             files = [os.path.join(cache_dir, f) for f in os.listdir(cache_dir) if f.endswith('.png')]
             if len(files) >= 50:
@@ -283,7 +283,7 @@ def cache_album_art(cache_key, surface, base_dir):
                 oldest_file = files[0]
                 os.remove(oldest_file)
                 logger.info(f"Cache full! Deleted oldest album art to make room: {oldest_file}")
-                
+
             pygame.image.save(surface, file_path)
             logger.info(f"Cached new album art for collage: {file_path}")
     except Exception as e:

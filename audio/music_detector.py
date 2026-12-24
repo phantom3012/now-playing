@@ -24,7 +24,7 @@ class MusicDetector:
         # Paths to the ML model and class map
         model_path = os.path.join(paths.ML_MODEL_DIR, '1.tflite')
         class_map_path = os.path.join(paths.ML_MODEL_DIR, 'yamnet_class_map.csv')
-        
+
         self.model_loaded = False
         if not os.path.exists(model_path):
             logger.warning("YAMNet model not found in /ml-model/. ML detection bypassed.")
@@ -35,7 +35,7 @@ class MusicDetector:
             self.interpreter.allocate_tensors()
             self.input_details = self.interpreter.get_input_details()
             self.output_details = self.interpreter.get_output_details()
-            
+
             self.music_classes = self._load_music_classes(class_map_path)
             self.model_loaded = True
             logger.success(f"YAMNet model loaded successfully. Tracking {len(self.music_classes)} music classes.")
@@ -50,7 +50,7 @@ class MusicDetector:
         if not os.path.exists(csv_path):
             logger.warning("Class map file missing! Defaulting class filters.")
             return {132, 133, 134, 135, 136, 137}
-            
+
         try:
             with open(csv_path, mode='r', encoding='utf-8') as f:
                 reader = csv.reader(f)
@@ -65,7 +65,7 @@ class MusicDetector:
                             music_indices.add(index)
         except Exception as e:
             logger.error(f"Error parsing class map CSV: {e}")
-            
+
         return music_indices
 
     def _pcm_to_float32(self, raw_audio_bytes):

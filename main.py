@@ -3,6 +3,7 @@ import argparse
 import signal
 import pygame
 import common.logger_utils as logger_utils
+import display.display_utils as display_utils
 
 # Fetch our standardized native logger
 logger = logger_utils.get_logger("Main")
@@ -123,7 +124,6 @@ class NowPlayingApp:
             # Pre-fetch album art off the 60 FPS UI thread
             art_url = song_dict.get('cover_art_url') or song_dict.get('image_url')
             if art_url and not song_dict.get('image_bytes'):
-                import display.display_utils as display_utils
                 loop = asyncio.get_running_loop()
                 song_dict['image_bytes'] = await loop.run_in_executor(
                     None, display_utils.download_image, art_url
