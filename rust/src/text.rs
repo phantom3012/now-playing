@@ -62,8 +62,9 @@ impl TextRenderer {
             cursor_x += m.advance_width;
         }
 
+        let pad_x = 2_usize;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let width = cursor_x.ceil().max(1.0) as usize + 2;
+        let width = cursor_x.ceil().max(1.0) as usize + pad_x * 2;
         if width == 0 || height == 0 {
             return None;
         }
@@ -90,14 +91,15 @@ impl TextRenderer {
                     if coverage == 0 {
                         continue;
                     }
-                    let dst_x = gx + i32::try_from(col).unwrap_or(0);
+                    let dst_x =
+                        gx + i32::try_from(col).unwrap_or(0) + i32::try_from(pad_x).unwrap_or(2);
                     if dst_x < 0 {
                         continue;
                     }
                     let Ok(ux) = usize::try_from(dst_x) else {
                         continue;
                     };
-                    if ux >= width {
+                    if ux >= width - pad_x {
                         continue;
                     }
                     let idx = (uy * width + ux) * 4;

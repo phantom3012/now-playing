@@ -152,6 +152,22 @@ fn rgb_to_vec3(rgb: Rgb) -> (f32, f32, f32) {
     )
 }
 
+/// Standard cubic smoothstep easing (`0.0..=1.0` -> `0.0..=1.0`).
+fn smoothstep01(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// Lifts a theme text color 55% toward crisp white so artist/meta remain
+/// legible over saturated or mid-tone album gradients.
+fn lift_text_color(c: Rgb) -> Rgb {
+    let lift = |ch: u8| {
+        let mixed = f32::from(ch) * 0.45 + 248.0 * 0.55;
+        assets::unit_to_u8(mixed / 255.0)
+    };
+    [lift(c[0]), lift(c[1]), lift(c[2])]
+}
+
 /// Compiles a single GLSL shader stage.
 ///
 /// # Safety
@@ -546,6 +562,29 @@ impl GpuState {
         }
     }
 
+    fn draw_shadowed_quad(
+        &self,
+        tex: glow::Texture,
+        center_x: f32,
+        center_y: f32,
+        half_w: f32,
+        half_h: f32,
+        alpha: f32,
+    ) {
+        self.draw_quad(
+            tex,
+            (center_x + 0.0025, center_y - 0.0055, half_w, half_h),
+            0.0,
+            (0.0, 0.0, 0.0, alpha * 0.62),
+        );
+        self.draw_quad(
+            tex,
+            (center_x, center_y, half_w, half_h),
+            0.0,
+            (1.0, 1.0, 1.0, alpha),
+        );
+    }
+
     /// Exact Rust port of Python's `SyncedScrollGroup` continuous wrap-around marquee.
     fn draw_text_group_synced(
         &self,
@@ -560,8 +599,8 @@ impl GpuState {
         #[allow(clippy::cast_possible_truncation)]
         let max_w_px = (f64::from(max_ndc_w) * 0.5 * win_w) as f32;
         let gap_px = 150.0_f32;
-        let speed_px_per_s = 300.0_f32; // matches Python `speed=5` px/frame @ 60 FPS
-        let pause_s = 0.5_f32; // matches Python `pause_duration=30` frames @ 60 FPS
+        let speed_px_per_s = 115.0_f32; // calm, readable ambient scroll speed
+        let pause_s = 1.5_f32; // brief reading pause before each loop
 
         let mut max_overflow_cycle_px = 0.0_f32;
         for (asset_opt, _, _) in items {
@@ -595,8 +634,9 @@ impl GpuState {
             let scissor_w = ((f64::from(max_ndc_w) * 0.5) * win_w).ceil() as i32;
             unsafe {
                 self.gl.enable(glow::SCISSOR_TEST);
-                self.gl
-                    .scissor(scissor_x.max(0), 0, scissor_w.max(1), self.height.max(1));
+                let sx = scissor_x.max(0);
+                let sw = scissor_w.max(1).min((self.width - sx).max(1));
+                self.gl.scissor(sx, 0, sw, self.height.max(1));
             }
         }
 
@@ -612,11 +652,13 @@ impl GpuState {
             let half_h = (f64::from(asset.height) / win_h) as f32;
 
             if w_px <= max_w_px {
-                self.draw_quad(
+                self.draw_shadowed_quad(
                     asset.tex,
-                    (left_x + half_w, center_y, half_w, half_h),
-                    0.0,
-                    (1.0, 1.0, 1.0, alpha),
+                    left_x + half_w,
+                    center_y,
+                    half_w,
+                    half_h,
+                    alpha,
                 );
             } else {
                 let cycle_px = w_px + gap_px;
@@ -626,24 +668,9 @@ impl GpuState {
                 let offset_ndc = (f64::from(item_offset_px) * 2.0 / win_w) as f32;
                 #[allow(clippy::cast_possible_truncation)]
                 let cycle_ndc = (f64::from(cycle_px) * 2.0 / win_w) as f32;
-
-                self.draw_quad(
-                    asset.tex,
-                    (left_x + offset_ndc + half_w, center_y, half_w, half_h),
-                    0.0,
-                    (1.0, 1.0, 1.0, alpha),
-                );
-                self.draw_quad(
-                    asset.tex,
-                    (
-                        left_x + offset_ndc + cycle_ndc + half_w,
-                        center_y,
-                        half_w,
-                        half_h,
-                    ),
-                    0.0,
-                    (1.0, 1.0, 1.0, alpha),
-                );
+                let x1 = left_x + offset_ndc + half_w;
+                self.draw_shadowed_quad(asset.tex, x1, center_y, half_w, half_h, alpha);
+                self.draw_shadowed_quad(asset.tex, x1 + cycle_ndc, center_y, half_w, half_h, alpha);
             }
         }
 
@@ -802,8 +829,8 @@ impl GpuState {
         let text_right = 0.93_f32;
         let items = [
             (self.title_tex.as_ref(), 0.14, alpha),
-            (self.artist_tex.as_ref(), -0.02, alpha * 0.92),
-            (self.meta_tex.as_ref(), -0.15, alpha * 0.78),
+            (self.artist_tex.as_ref(), -0.02, alpha * 0.96),
+            (self.meta_tex.as_ref(), -0.15, alpha * 0.88),
         ];
         self.draw_text_group_synced(&items, text_x, text_right, p.track_elapsed_s);
 
@@ -1035,17 +1062,17 @@ pub fn run_gles2_loop(
 
         let alpha_step = if target_rms > smooth_rms { 0.30 } else { 0.08 };
         smooth_rms += (target_rms - smooth_rms) * alpha_step;
-        clock_mix += (target_clock - clock_mix) * (dt * 4.0).min(1.0);
-        if clock_mix > 0.004 {
+        let eased_clock = step_clock_fade(&mut clock_mix, target_clock, dt);
+        if eased_clock > 0.004 {
             mosaic.update(dt);
         }
 
         let elapsed_s = start.elapsed().as_secs_f32();
         let scene = SceneParams {
             theme: &theme,
-            osc: (elapsed_s * 0.75).sin() * 0.22,
+            osc: (elapsed_s * 0.22).sin() * 0.22,
             smooth_rms,
-            clock_mix,
+            clock_mix: eased_clock,
             vinyl_angle: elapsed_s * 0.65,
             spinner_angle: -elapsed_s * 4.2,
             refreshing,
@@ -1109,9 +1136,10 @@ fn handle_message(
                     (true, false) => release_year,
                     (true, true) => String::new(),
                 };
-                let t = tr.rasterize_line(&title, 108.0, [250, 250, 252]);
-                let a = tr.rasterize_line(&artist, 72.0, theme.quaternary);
-                let m = tr.rasterize_line(&meta, 48.0, [205, 210, 222]);
+                let q = lift_text_color(theme.quaternary);
+                let t = tr.rasterize_line(&title, 108.0, [252, 252, 255]);
+                let a = tr.rasterize_line(&artist, 72.0, q);
+                let m = tr.rasterize_line(&meta, 48.0, q);
                 GpuState::replace_tex_asset(&gpu.gl, &mut gpu.title_tex, t);
                 GpuState::replace_tex_asset(&gpu.gl, &mut gpu.artist_tex, a);
                 GpuState::replace_tex_asset(&gpu.gl, &mut gpu.meta_tex, m);
@@ -1181,4 +1209,15 @@ fn refresh_clock_textures(
         GpuState::replace_tex_asset(&gpu.gl, &mut gpu.date_tex, dt_tex);
     }
     *last_minute = minute_key;
+}
+
+fn step_clock_fade(clock_mix: &mut f32, target: f32, dt: f32) -> f32 {
+    let fade_speed = 1.05_f32;
+    let delta = target - *clock_mix;
+    if delta.abs() <= dt * fade_speed {
+        *clock_mix = target;
+    } else {
+        *clock_mix += delta.signum() * dt * fade_speed;
+    }
+    smoothstep01(*clock_mix)
 }
