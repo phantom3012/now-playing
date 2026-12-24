@@ -206,6 +206,8 @@ class NowPlayingRecognizer:
                         raw_audio, actual_rate = await loop.run_in_executor(None, self._record_raw_audio, self.record_seconds)
                 else:
                     logger.info(f"Recording segment for recognition... Retry {retry_count}/{max_retries}")
+                    # Wait for fresh audio so retries do not re-query the exact same ring-buffer slice.
+                    await asyncio.sleep(4.0)
                     raw_audio, actual_rate = await loop.run_in_executor(None, self._record_raw_audio, self.record_seconds)
 
                 if not raw_audio:

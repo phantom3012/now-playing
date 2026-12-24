@@ -1,0 +1,52 @@
+[package]
+name = "now-playing-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Hardware-accelerated GLES2 ambient Now Playing display for Raspberry Pi"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+signal-hook = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Display dependencies (enabled with `--features kmsdrm` on the Pi where libsdl2-dev is installed)
+[features]
+default = []
+kmsdrm = ["dep:sdl2", "dep:glow", "dep:image", "dep:fontdue"]
+
+[dependencies.sdl2]
+version = "0.37"
+optional = true
+
+[dependencies.glow]
+version = "0.16"
+optional = true
+
+[dependencies.image]
+version = "0.25"
+default-features = false
+features = ["png", "jpeg"]
+optional = true
+
+[dependencies.fontdue]
+version = "0.9"
+optional = true
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
