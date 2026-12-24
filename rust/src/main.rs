@@ -64,7 +64,7 @@ fn main() -> Result<()> {
 
     #[cfg(feature = "kmsdrm")]
     {
-        renderer::run_gles2_loop(rx, shutdown)?;
+        renderer::run_gles2_loop(&rx, &shutdown)?;
     }
 
     #[cfg(not(feature = "kmsdrm"))]

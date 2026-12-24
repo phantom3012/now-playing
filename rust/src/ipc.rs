@@ -28,7 +28,7 @@ pub fn spawn_ipc_server(socket_path: &Path, tx: Sender<DisplayMessage>) -> Resul
             match incoming {
                 Ok(stream) => {
                     let tx_clone = tx.clone();
-                    thread::spawn(move || handle_client(stream, tx_clone));
+                    thread::spawn(move || handle_client(stream, &tx_clone));
                 }
                 Err(err) => warn!(error = %err, "IPC accept failed"),
             }
@@ -38,7 +38,7 @@ pub fn spawn_ipc_server(socket_path: &Path, tx: Sender<DisplayMessage>) -> Resul
     Ok(())
 }
 
-fn handle_client(stream: UnixStream, tx: Sender<DisplayMessage>) {
+fn handle_client(stream: UnixStream, tx: &Sender<DisplayMessage>) {
     let reader = BufReader::new(stream);
     for line in reader.lines() {
         let Ok(line) = line else {
