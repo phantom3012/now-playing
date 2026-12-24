@@ -11,6 +11,9 @@ use fontdue::{Font, FontSettings};
 
 use crate::protocol::Rgb;
 
+/// Safe upper bound below `VideoCore` IV's `GL_MAX_TEXTURE_SIZE` (2048px).
+const MAX_TEX_WIDTH: f32 = 1960.0;
+
 /// Tightly cropped RGBA bitmap produced from a single line of text.
 #[derive(Debug, Clone)]
 pub struct RasterizedText {
@@ -43,17 +46,29 @@ impl TextRenderer {
             return None;
         }
 
-        let metrics = self.font.horizontal_line_metrics(px_size)?;
+        // Pre-measure width and scale `px_size` down if needed so the texture
+        // never exceeds VideoCore IV's 2048px hardware limit.
+        let est_width: f32 = text
+            .chars()
+            .map(|ch| self.font.metrics(ch, px_size).advance_width)
+            .sum();
+        let effective_px = if est_width > MAX_TEX_WIDTH {
+            (px_size * (MAX_TEX_WIDTH / est_width)).max(16.0)
+        } else {
+            px_size
+        };
+
+        let metrics = self.font.horizontal_line_metrics(effective_px)?;
         let ascent = metrics.ascent.ceil();
         let descent = metrics.descent.floor();
-        let line_h_f = (ascent - descent).max(px_size).ceil();
+        let line_h_f = (ascent - descent).max(effective_px).ceil();
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let height = line_h_f as usize;
 
         let mut glyphs = Vec::with_capacity(text.len());
         let mut cursor_x = 0.0_f32;
         for ch in text.chars() {
-            let (m, bitmap) = self.font.rasterize(ch, px_size);
+            let (m, bitmap) = self.font.rasterize(ch, effective_px);
             #[allow(clippy::cast_possible_truncation)]
             let gx =
                 (cursor_x + f32::from(u16::try_from(m.xmin.max(0)).unwrap_or(0))).round() as i32;
