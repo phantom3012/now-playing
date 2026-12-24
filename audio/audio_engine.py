@@ -33,7 +33,7 @@ class NowPlayingRecognizer:
         
         # --- MIC DEBUGGING TOGGLE ---
         # Set to True to write the last-captured audio to 'debug_mic.wav'
-        self.debug_mic = True
+        self.debug_mic = False
         
         self.channels = 1
         self.sample_width = 2  # 16-bit PCM is 2 bytes
@@ -84,7 +84,7 @@ class NowPlayingRecognizer:
                         data = samples.astype(np.int16).tobytes()
 
                     # Normalized RMS (0.0 to 1.0)
-                    rms = float(np.sqrt(np.mean((samples / 32768.0) ** 2))) if len(samples) else 0.0
+                    rms = (float(np.sqrt(np.dot(samples, samples) / len(samples))) / 32768.0) if len(samples) else 0.0
                     self.current_rms = min(1.0, max(0.0, rms - 0.004) * 30.0)
 
                     with self._ring_lock:

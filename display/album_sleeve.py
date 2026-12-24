@@ -17,6 +17,8 @@ class AlbumSleeveDisplay(BaseNowPlayingDisplay):
         self.art_surface = None
         self.sleeve_shadow = None
         self.vinyl_overlay = None
+        self._cached_rotated_vinyl = None
+        self._vinyl_frame_toggle = False
 
     def _build_art_surfaces(self, song_dict, raw_track, scaled_art, art_size):
         """Builds the rounded album-art sleeve plus the smaller peeking record."""
@@ -38,6 +40,7 @@ class AlbumSleeveDisplay(BaseNowPlayingDisplay):
         )
         self.vinyl_overlay = display_utils.create_vinyl_overlay(vinyl_size)
         self.vinyl_shadow = display_utils.create_circular_shadow(vinyl_size)
+        self._cached_rotated_vinyl = None
 
     def _reset_art_surfaces(self):
         """Clears all sleeve/record surfaces when no art is available."""
@@ -46,6 +49,7 @@ class AlbumSleeveDisplay(BaseNowPlayingDisplay):
         self.vinyl_surface = None
         self.vinyl_overlay = None
         self.vinyl_shadow = None
+        self._cached_rotated_vinyl = None
 
     def _draw_artwork(self, art_x, art_y, art_size):
         """Draws the peeking spinning record behind the flat album-art sleeve."""
@@ -58,10 +62,12 @@ class AlbumSleeveDisplay(BaseNowPlayingDisplay):
                 shadow_rect = self.vinyl_shadow.get_rect(center=(sleeve_center_x + 5, vinyl_center_y + 5))
                 self.screen.blit(self.vinyl_shadow, shadow_rect)
 
-            self.vinyl_rotation = (self.vinyl_rotation - 0.9) % 360
-            rotated_vinyl = pygame.transform.rotozoom(self.vinyl_surface, self.vinyl_rotation, 1.0)
-            vinyl_rect = rotated_vinyl.get_rect(center=(sleeve_center_x, vinyl_center_y))
-            self.screen.blit(rotated_vinyl, vinyl_rect)
+            self._vinyl_frame_toggle = not self._vinyl_frame_toggle
+            if self._cached_rotated_vinyl is None or self._vinyl_frame_toggle:
+                self.vinyl_rotation = (self.vinyl_rotation - 1.8) % 360
+                self._cached_rotated_vinyl = pygame.transform.rotozoom(self.vinyl_surface, self.vinyl_rotation, 1.0)
+            vinyl_rect = self._cached_rotated_vinyl.get_rect(center=(sleeve_center_x, vinyl_center_y))
+            self.screen.blit(self._cached_rotated_vinyl, vinyl_rect)
 
             if self.vinyl_overlay:
                 overlay_rect = self.vinyl_overlay.get_rect(center=(sleeve_center_x, vinyl_center_y))

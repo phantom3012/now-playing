@@ -289,27 +289,47 @@ def cache_album_art(cache_key, surface, base_dir):
     except Exception as e:
         logger.error(f"Failed to cache album art: {e}")
 
+_spinner_static_cache = {}
+_spinner_work_cache = {}
+
+
 def create_refresh_spinner(angle, radius=16, text="", font=None, color=(255, 255, 255)):
-    """Generates a subtle rotating spinner surface. Theme color can be passed to override white."""
+    """Generates a subtle rotating spinner surface using cached static ring/text and a reusable work buffer."""
     if text:
-        radius = max(radius, 16) 
-        
+        radius = max(radius, 16)
+
     size = (radius * 2) + 16
-    spinner_surf = pygame.Surface((size, size), pygame.SRCALPHA)
     center = (size // 2, size // 2)
-    
-    # Subtle background ring matching the target color with 40/255 alpha opacity
-    pygame.draw.circle(spinner_surf, color[:3] + (40,), center, radius, 2)
-    
-    # Highlighted rotating arc (approx 120 degrees) matching the target color with 200/255 alpha opacity
+    rgb = tuple(color[:3])
+    static_key = (radius, text, rgb)
+
+    static_surf = _spinner_static_cache.get(static_key)
+    if static_surf is None:
+        static_surf = pygame.Surface((size, size), pygame.SRCALPHA)
+        pygame.draw.circle(static_surf, rgb + (40,), center, radius, 2)
+        if text and font:
+            text_surf = font.render(text, True, color)
+            text_surf.set_alpha(200)
+            static_surf.blit(text_surf, text_surf.get_rect(center=center))
+        if len(_spinner_static_cache) > 16:
+            _spinner_static_cache.clear()
+        _spinner_static_cache[static_key] = static_surf
+
+    work_surf = _spinner_work_cache.get(size)
+    if work_surf is None:
+        work_surf = pygame.Surface((size, size), pygame.SRCALPHA)
+        _spinner_work_cache[size] = work_surf
+
+    work_surf.fill((0, 0, 0, 0))
+    work_surf.blit(static_surf, (0, 0))
+
     end_rad = angle + (math.pi * 0.6)
-    pygame.draw.arc(spinner_surf, color[:3] + (200,), (center[0]-radius, center[1]-radius, radius*2, radius*2), angle, end_rad, 2)
-    
-    # Draw retry text perfectly centered inside the ring
-    if text and font:
-        text_surf = font.render(text, True, color)
-        text_surf.set_alpha(200)
-        text_rect = text_surf.get_rect(center=center)
-        spinner_surf.blit(text_surf, text_rect)
-        
-    return spinner_surf
+    pygame.draw.arc(
+        work_surf,
+        rgb + (200,),
+        (center[0] - radius, center[1] - radius, radius * 2, radius * 2),
+        angle,
+        end_rad,
+        2,
+    )
+    return work_surf

@@ -252,17 +252,21 @@ class NowPlayingApp:
         target_fps = 60
         frame_time = 1.0 / target_fps
 
+        loop = asyncio.get_running_loop()
+        next_frame_time = loop.time()
+
         try:
             while self.running:
-                loop_start = asyncio.get_event_loop().time()
-
                 # Check events and render current state
                 self._handle_pygame_events()
                 self.display.draw_frame()
 
-                # Calculate real draw elapsed time, and sleep precisely for remaining frame duration
-                elapsed = asyncio.get_event_loop().time() - loop_start
-                await asyncio.sleep(max(0.001, frame_time - elapsed))
+                # Drift-compensated frame pacing with reset guard to avoid catch-up starvation
+                next_frame_time += frame_time
+                now = loop.time()
+                if now - next_frame_time > frame_time * 2:
+                    next_frame_time = now
+                await asyncio.sleep(max(0.001, next_frame_time - now))
 
         finally:
             self._shutdown()

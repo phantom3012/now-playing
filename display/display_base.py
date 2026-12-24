@@ -83,9 +83,20 @@ class BaseNowPlayingDisplay:
         self.spinner_angle = 0.0
         self.refresh_retry = ""
 
-        # Cached UI Overlay & Glow (MASSIVE PERFORMANCE BOOST)
-        self.glow_base = self._build_glow_base()
+        # Cached UI Overlay & Glow (1/4 linear res for ~16x faster scaling during IDLE)
+        full_glow = self._build_glow_base()
+        self._glow_base_full_w = full_glow.get_width()
+        self._glow_base_full_h = full_glow.get_height()
+        self.glow_base = pygame.transform.smoothscale(
+            full_glow,
+            (max(128, self._glow_base_full_w // 4), max(128, self._glow_base_full_h // 4)),
+        )
+        self._cached_idle_glow = None
+        self._cached_idle_glow_key = None
         self.art_glow_surface = None
+        self._art_glow_base_size = 0
+        self._cached_scaled_glow = None
+        self._cached_glow_key = None
         self.audio_rms_getter = None
         self.smooth_rms = 0.0
         self.ui_overlay = pygame.Surface((self.width, self.height), pygame.SRCALPHA)
@@ -395,14 +406,19 @@ class BaseNowPlayingDisplay:
         self.text_color = display_utils.avg_color(self.bg_color, self.color_quaternary)
 
         # Animated gradient background (shared across engines)
-        self.bg_surface = display_utils.create_animated_gradient(self.width, self.height, self.theme_colors)
+        self.bg_surface = display_utils.create_animated_gradient(self.width, self.height, self.theme_colors).convert()
         self.bg_animation_progress = 0.0
 
-        # Theme-tinted audio-reactive glow behind the artwork
+        # Theme-tinted audio-reactive glow (1/4 linear resolution for ~16x faster scaling)
         _, _, art_size, _, _ = self._art_geometry()
+        self._art_glow_base_size = int(art_size * 2.25)
         self.art_glow_surface = display_utils.create_art_glow(
-            int(art_size * 2.25), self.color_primary, self.color_secondary
+            max(128, int(self._art_glow_base_size * 0.25)),
+            self.color_primary,
+            self.color_secondary,
         )
+        self._cached_scaled_glow = None
+        self._cached_glow_key = None
 
         art_url = song_dict.get('cover_art_url') or song_dict.get('image_url')
         _, _, art_size, _, _ = self._art_geometry()
@@ -469,16 +485,19 @@ class BaseNowPlayingDisplay:
                 max_scale = 1.15
                 current_scale = min_scale + (pulse * (max_scale - min_scale))
 
-                scaled_w = int(self.glow_base.get_width() * current_scale)
-                scaled_h = int(self.glow_base.get_height() * current_scale)
-
-                current_glow = pygame.transform.scale(self.glow_base, (scaled_w, scaled_h))
+                quant_key = int(round(current_scale * 40))  # 0.025 scale steps
+                if self._cached_idle_glow_key != quant_key or self._cached_idle_glow is None:
+                    q_scale = quant_key / 40.0
+                    scaled_w = int(self._glow_base_full_w * q_scale)
+                    scaled_h = int(self._glow_base_full_h * q_scale)
+                    self._cached_idle_glow = pygame.transform.scale(self.glow_base, (scaled_w, scaled_h))
+                    self._cached_idle_glow_key = quant_key
 
                 glow_alpha = int(30 + (pulse * 80))
-                current_glow.set_alpha(glow_alpha)
+                self._cached_idle_glow.set_alpha(glow_alpha)
 
-                glow_rect = current_glow.get_rect(center=(self.width // 2, self.height // 2))
-                self.screen.blit(current_glow, glow_rect)
+                glow_rect = self._cached_idle_glow.get_rect(center=(self.width // 2, self.height // 2))
+                self.screen.blit(self._cached_idle_glow, glow_rect)
                 self.screen.blit(self.ui_overlay, (0, 0))
 
         elif self.display_state == 'PLAYING':
@@ -504,16 +523,19 @@ class BaseNowPlayingDisplay:
                 self.smooth_rms += (raw_rms - self.smooth_rms) * alpha_step
                 level = min(1.0, max(0.0, self.smooth_rms))
                 glow_scale = 0.80 + (level * 0.28)
-                base_w, base_h = self.art_glow_surface.get_size()
-                scaled_glow = pygame.transform.scale(
-                    self.art_glow_surface, (int(base_w * glow_scale), int(base_h * glow_scale))
-                )
+                quant_key = int(round(glow_scale * 50))  # 0.02 scale steps
+                if self._cached_glow_key != quant_key or self._cached_scaled_glow is None:
+                    target_sz = int(self._art_glow_base_size * (quant_key / 50.0))
+                    self._cached_scaled_glow = pygame.transform.scale(
+                        self.art_glow_surface, (target_sz, target_sz)
+                    )
+                    self._cached_glow_key = quant_key
                 glow_alpha = int(30 + level * 165)
-                scaled_glow.set_alpha(glow_alpha)
-                glow_rect = scaled_glow.get_rect(
+                self._cached_scaled_glow.set_alpha(glow_alpha)
+                glow_rect = self._cached_scaled_glow.get_rect(
                     center=(art_x + art_size // 2, art_y + art_size // 2)
                 )
-                self.screen.blit(scaled_glow, glow_rect)
+                self.screen.blit(self._cached_scaled_glow, glow_rect)
 
             # 3. Engine-specific left-side graphic
             self._draw_artwork(art_x, art_y, art_size)
