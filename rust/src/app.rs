@@ -19,10 +19,10 @@ use std::time::Duration;
 
 use tracing::{info, warn};
 
-use crate::audio::{self, AudioEngine};
-use crate::ml::MusicDetector;
-use crate::protocol::DisplayMessage;
-use crate::shazam;
+use crate::audio::engine::{self as audio, AudioEngine};
+use crate::audio::ml::MusicDetector;
+use crate::audio::shazam;
+use crate::common::protocol::DisplayMessage;
 
 const MAX_RETRIES: u32 = 3;
 const RETRY_FRESH_AUDIO_S: f32 = 4.0;
@@ -34,10 +34,12 @@ const LOOP_COOLDOWN_S: u64 = 3;
 /// Spawns the standalone native audio/ML/Shazam threads feeding `tx`.
 pub fn spawn_standalone_backend(
     repo_root: PathBuf,
+    mic_gain: f32,
+    yamnet_threshold: f32,
     tx: Sender<DisplayMessage>,
     shutdown: &Arc<AtomicBool>,
 ) -> AudioEngine {
-    let audio = AudioEngine::start();
+    let audio = AudioEngine::start_with_gain(mic_gain);
 
     // 1. Live RMS streamer (~30 Hz) directly into the renderer channel.
     let audio_rms = audio.clone();
@@ -60,7 +62,7 @@ pub fn spawn_standalone_backend(
     let stop_rec = Arc::clone(shutdown);
     thread::Builder::new()
         .name("recognition-loop".to_owned())
-        .spawn(move || recognition_loop(&repo_root, &audio_rec, &tx, &stop_rec))
+        .spawn(move || recognition_loop(&repo_root, yamnet_threshold, &audio_rec, &tx, &stop_rec))
         .ok();
 
     audio
@@ -90,13 +92,14 @@ fn sleep_interruptible(seconds: f32, shutdown: &AtomicBool) -> bool {
 
 fn recognition_loop(
     repo_root: &Path,
+    yamnet_threshold: f32,
     audio: &AudioEngine,
     tx: &Sender<DisplayMessage>,
     shutdown: &AtomicBool,
 ) {
     let ml_dir = repo_root.join("ml-model");
     let cache_dir = repo_root.join("album_cache");
-    let detector = MusicDetector::load(&ml_dir);
+    let detector = MusicDetector::load_with_threshold(&ml_dir, yamnet_threshold);
 
     let mut first_song_found = false;
     let mut ml_miss_count: u32 = 0;

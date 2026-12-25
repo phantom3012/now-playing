@@ -10,7 +10,7 @@ use std::thread;
 use anyhow::{Context, Result};
 use tracing::{info, warn};
 
-use crate::protocol::{parse_line, DisplayMessage};
+use crate::common::protocol::{parse_line, DisplayMessage};
 
 /// Spawns a background thread accepting NDJSON messages on `socket_path`.
 pub fn spawn_ipc_server(socket_path: &Path, tx: Sender<DisplayMessage>) -> Result<()> {

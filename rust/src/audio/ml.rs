@@ -15,6 +15,7 @@ use std::path::Path;
 use tracing::{info, warn};
 
 /// Default confidence threshold matching Python `music_detector.py:155`.
+#[allow(dead_code)]
 pub const MUSIC_SCORE_THRESHOLD: f32 = 0.30;
 /// Fallback normalized energy threshold when `libtensorflowlite_c.so` is absent.
 const FALLBACK_ENERGY_THRESHOLD: f32 = 0.012;
@@ -241,13 +242,15 @@ pub struct MusicDetector {
     pub music_classes: HashSet<usize>,
     /// Human-readable class names keyed by `YAMNet` index.
     class_names: HashMap<usize, String>,
+    /// Confidence threshold (`0.05..=0.95`) required to flag music.
+    score_threshold: f32,
     #[cfg(feature = "tflite")]
     runtime: Option<ffi::TfliteYamnet>,
 }
 
 impl MusicDetector {
     /// Loads `yamnet_class_map.csv` (and `1.tflite` when `--features tflite` is enabled).
-    pub fn load(ml_model_dir: &Path) -> Self {
+    pub fn load_with_threshold(ml_model_dir: &Path, threshold: f32) -> Self {
         let csv_path = ml_model_dir.join("yamnet_class_map.csv");
         let (music_classes, class_names) = parse_class_map(&csv_path);
 
@@ -279,6 +282,7 @@ impl MusicDetector {
         Self {
             music_classes,
             class_names,
+            score_threshold: threshold.clamp(0.05, 0.95),
             #[cfg(feature = "tflite")]
             runtime,
         }
@@ -314,7 +318,7 @@ impl MusicDetector {
 
     /// Applies the exact `YAMNet` class + threshold check (`music_detector.py:155`).
     pub fn matches_yamnet_score(&self, top_class_idx: usize, top_score: f32) -> bool {
-        self.music_classes.contains(&top_class_idx) && top_score > MUSIC_SCORE_THRESHOLD
+        self.music_classes.contains(&top_class_idx) && top_score > self.score_threshold
     }
 }
 
@@ -380,6 +384,7 @@ mod tests {
         let det = MusicDetector {
             music_classes: HashSet::from([132]),
             class_names: HashMap::from([(132, "Music".to_owned())]),
+            score_threshold: super::MUSIC_SCORE_THRESHOLD,
             #[cfg(feature = "tflite")]
             runtime: None,
         };
@@ -393,6 +398,7 @@ mod tests {
         let det = MusicDetector {
             music_classes: HashSet::new(),
             class_names: HashMap::new(),
+            score_threshold: super::MUSIC_SCORE_THRESHOLD,
             #[cfg(feature = "tflite")]
             runtime: None,
         };

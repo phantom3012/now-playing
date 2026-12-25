@@ -9,7 +9,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use fontdue::{Font, FontSettings};
 
-use crate::protocol::Rgb;
+use crate::common::protocol::Rgb;
 
 /// Safe upper bound below `VideoCore` IV's `GL_MAX_TEXTURE_SIZE` (2048px).
 const MAX_TEX_WIDTH: f32 = 1960.0;

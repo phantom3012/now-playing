@@ -19,7 +19,7 @@ use rustfft::num_complex::Complex;
 use rustfft::FftPlanner;
 use serde_json::{json, Value};
 
-use crate::protocol::{Rgb, ThemeColors};
+use crate::common::protocol::{Rgb, ThemeColors};
 
 const SHAZAM_FFT_SIZE: usize = 2048;
 const SHAZAM_FFT_BINS: usize = 1025;
@@ -437,7 +437,7 @@ pub fn cache_cover_art(
     bytes.hash(&mut hasher);
     let target_hash = hasher.finish();
     #[cfg(feature = "kmsdrm")]
-    let target_visual_sig = crate::assets::perceptual_hash_8x8(&bytes);
+    let target_visual_sig = crate::display::assets::perceptual_hash_8x8(&bytes);
 
     if let Ok(entries) = fs::read_dir(cache_dir) {
         for entry in entries.flatten() {
@@ -451,7 +451,7 @@ pub fn cache_cover_art(
                 #[cfg(feature = "kmsdrm")]
                 if let (Some(th), Some(eh)) = (
                     target_visual_sig,
-                    crate::assets::perceptual_hash_8x8(&existing_bytes),
+                    crate::display::assets::perceptual_hash_8x8(&existing_bytes),
                 ) {
                     if (th ^ eh).count_ones() <= 4 {
                         return Ok(Some(p));

@@ -10,8 +10,8 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use image::imageops::FilterType;
 
-use crate::protocol::{Rgb, ThemeColors};
-use crate::wifi::WifiStatus;
+use crate::common::protocol::{Rgb, ThemeColors};
+use crate::common::wifi::WifiStatus;
 
 /// Width of the seamless repeating 5-stop gradient strip texture.
 pub const GRADIENT_TEX_WIDTH: i32 = 256;

@@ -27,15 +27,15 @@ use signal_hook::consts::{SIGTERM, SIGUSR1};
 use signal_hook::flag;
 use tracing::{info, warn};
 
-use crate::assets::{
+use crate::common::config::{Config, DisplayMode};
+use crate::common::protocol::{DisplayMessage, Rgb, ThemeColors};
+use crate::common::wifi::WifiStatus;
+use crate::display::assets::{
     self, GLOW_TEX_SIZE, GRADIENT_TEX_WIDTH, SHADOW_TEX_SIZE, SPINNER_TEX_SIZE, VINYL_TEX_SIZE,
     WIFI_TEX_HEIGHT, WIFI_TEX_WIDTH,
 };
-use crate::config::{Config, DisplayMode};
-use crate::mosaic::MosaicState;
-use crate::protocol::{DisplayMessage, Rgb, ThemeColors};
-use crate::text::{RasterizedText, TextRenderer};
-use crate::wifi::WifiStatus;
+use crate::display::mosaic::MosaicState;
+use crate::display::text::{RasterizedText, TextRenderer};
 
 const CLOCK_BG: (f32, f32, f32) = (12.0 / 255.0, 12.0 / 255.0, 15.0 / 255.0);
 const ALBUM_TEX_SIZE: u32 = 512;
@@ -1118,6 +1118,7 @@ struct SceneController {
     pending_msg: Option<DisplayMessage>,
     theme: ThemeColors,
     recent_themes: VecDeque<ThemeColors>,
+    themes_path: PathBuf,
     last_status_theme_idx: usize,
     last_status_text: String,
     retry_text: String,
@@ -1130,18 +1131,32 @@ struct SceneController {
 }
 
 impl SceneController {
-    fn new() -> Self {
+    fn new(themes_path: PathBuf) -> Self {
         let mut recent_themes = VecDeque::with_capacity(20);
-        for t in &STATUS_THEMES {
-            recent_themes.push_back(t.clone());
+        if let Ok(raw) = std::fs::read_to_string(&themes_path) {
+            if let Ok(saved) = serde_json::from_str::<Vec<ThemeColors>>(&raw) {
+                for t in saved.into_iter().take(20) {
+                    recent_themes.push_back(t);
+                }
+            }
         }
+        if recent_themes.is_empty() {
+            for t in &STATUS_THEMES {
+                recent_themes.push_back(t.clone());
+            }
+        }
+        let initial_theme = recent_themes
+            .front()
+            .cloned()
+            .unwrap_or_else(|| STATUS_THEMES[0].clone());
         Self {
             mode: ViewMode::Clock,
             fade_state: FadeState::None,
             fade_progress: 0.0,
             pending_msg: None,
-            theme: STATUS_THEMES[0].clone(),
+            theme: initial_theme,
             recent_themes,
+            themes_path,
             last_status_theme_idx: 0,
             last_status_text: String::new(),
             retry_text: String::new(),
@@ -1181,6 +1196,10 @@ impl SceneController {
             self.recent_themes.pop_front();
         }
         self.recent_themes.push_back(theme.clone());
+        let list: Vec<&ThemeColors> = self.recent_themes.iter().collect();
+        if let Ok(json) = serde_json::to_string_pretty(&list) {
+            let _ = std::fs::write(&self.themes_path, json);
+        }
     }
 
     fn ingest(&mut self, msg: DisplayMessage) {
@@ -1357,7 +1376,12 @@ pub fn run_gles2_loop(
 ) -> Result<()> {
     let (sdl, window, _gl_ctx, gl, width, height) = init_sdl_window()?;
     let mut wifi = WifiStatus::read();
-    let mut ctrl = SceneController::new();
+    let themes_path = config
+        .album_cache_dir
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("recent_themes.json");
+    let mut ctrl = SceneController::new(themes_path);
     let mut gpu = GpuState::new(gl, width, height, &ctrl.theme, wifi)?;
 
     let font_path = config.resources_dir.join(FONT_FILENAME);
@@ -1508,11 +1532,11 @@ fn refresh_clock_textures(
         let date_str = dt_now.format("%A, %B %-d").to_string();
         let mut clk = tr.rasterize_line(&minute_key, 220.0, [242, 244, 248]);
         if let Some(ref mut r) = clk {
-            crate::text::apply_vertical_gradient(r, theme.primary, theme.secondary);
+            crate::display::text::apply_vertical_gradient(r, theme.primary, theme.secondary);
         }
         let mut dt_tex = tr.rasterize_line(&date_str, 58.0, [234, 238, 246]);
         if let Some(ref mut r) = dt_tex {
-            crate::text::apply_vertical_gradient(r, theme.primary, theme.secondary);
+            crate::display::text::apply_vertical_gradient(r, theme.primary, theme.secondary);
         }
         GpuState::replace_tex_asset(&gpu.gl, &mut gpu.clock_tex, clk);
         GpuState::replace_tex_asset(&gpu.gl, &mut gpu.date_tex, dt_tex);

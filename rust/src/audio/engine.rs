@@ -19,6 +19,7 @@ use tracing::{info, warn};
 /// Native capture rate supported by the C-Media USB `PnP` Sound Device.
 pub const CAPTURE_RATE_HZ: u32 = 48_000;
 /// Exact software gain matched to Python's `NowPlayingRecognizer(software_gain=1.8)`.
+#[allow(dead_code)]
 pub const SOFTWARE_GAIN: f32 = 1.8;
 /// Seconds retained in the continuous ring buffer.
 pub const RING_SECONDS: usize = 12;
@@ -36,8 +37,9 @@ pub struct AudioEngine {
 }
 
 impl AudioEngine {
-    /// Starts background `48000 Hz` capture on the auto-detected USB ALSA device.
-    pub fn start() -> Self {
+    /// Starts background `48000 Hz` capture with an explicit software `mic_gain`.
+    pub fn start_with_gain(mic_gain: f32) -> Self {
+        let gain = mic_gain.clamp(0.1, 6.0);
         let device = auto_detect_alsa_mic();
         let ring = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_RING_SAMPLES)));
         let rms_bits = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
@@ -49,7 +51,7 @@ impl AudioEngine {
 
         thread::Builder::new()
             .name("audio-capture".to_owned())
-            .spawn(move || capture_loop(&device, &ring_t, &rms_t, &stop_t))
+            .spawn(move || capture_loop(&device, gain, &ring_t, &rms_t, &stop_t))
             .ok();
 
         Self {
@@ -226,6 +228,7 @@ pub fn f32_to_i16(samples: &[f32]) -> Vec<i16> {
 
 fn capture_loop(
     device: &str,
+    software_gain: f32,
     ring: &Arc<Mutex<VecDeque<i16>>>,
     rms_bits: &Arc<AtomicU32>,
     stop: &Arc<AtomicBool>,
@@ -257,7 +260,7 @@ fn capture_loop(
                 for &pair in raw_buf.as_chunks::<2>().0 {
                     let s = i16::from_le_bytes([pair[0], pair[1]]);
                     #[allow(clippy::cast_possible_truncation)]
-                    let boosted = (f32::from(s) * SOFTWARE_GAIN).clamp(-32_768.0, 32_767.0) as i16;
+                    let boosted = (f32::from(s) * software_gain).clamp(-32_768.0, 32_767.0) as i16;
                     gain_samples.push(boosted);
                 }
 

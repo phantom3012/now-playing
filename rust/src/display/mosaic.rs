@@ -52,7 +52,7 @@ fn hash_cover_file(path: &Path) -> Option<(u64, Option<u64>)> {
     let mut hasher = DefaultHasher::new();
     bytes.hash(&mut hasher);
     let exact = hasher.finish();
-    let visual = crate::assets::perceptual_hash_8x8(&bytes);
+    let visual = crate::display::assets::perceptual_hash_8x8(&bytes);
     Some((exact, visual))
 }
 
@@ -160,7 +160,7 @@ impl MosaicState {
 
                 let fade_in = (t.age / fade_dur).clamp(0.0, 1.0);
                 let fade_out = ((t.lifetime - t.age) / fade_dur).clamp(0.0, 1.0);
-                t.alpha = fade_in.min(fade_out) * 0.42;
+                t.alpha = fade_in.min(fade_out);
                 t.age >= t.lifetime
             };
             if expired {
