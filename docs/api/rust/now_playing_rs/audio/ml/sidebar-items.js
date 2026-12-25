@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["FALLBACK_ENERGY_THRESHOLD","MUSIC_SCORE_THRESHOLD"],"fn":["parse_class_map","rms_energy_gate"],"mod":["ffi"],"struct":["MusicDetector"]};

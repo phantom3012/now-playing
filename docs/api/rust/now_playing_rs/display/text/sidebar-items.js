@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["MAX_TEX_WIDTH"],"fn":["apply_vertical_gradient"],"struct":["RasterizedText","TextRenderer"]};

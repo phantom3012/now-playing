@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"mod":["assets","mosaic","renderer","text"]};

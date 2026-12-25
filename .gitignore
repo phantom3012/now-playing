@@ -29,3 +29,6 @@ Thumbs.db
 *.swp
 # Rust build artifacts
 rust/target/
+
+recent_themes.json
+# persisted recent album-art gradient palettes

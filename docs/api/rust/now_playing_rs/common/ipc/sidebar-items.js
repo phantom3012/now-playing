@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["handle_client","spawn_ipc_server"]};

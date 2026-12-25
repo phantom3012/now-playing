@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["ACTIVE_HOLD_S","LOOP_COOLDOWN_S","MAX_RETRIES","ML_SAMPLE_S","NOW_PLAYING_BRIDGE_S","RETRY_FRESH_AUDIO_S"],"fn":["clear_refreshing","clear_track","handle_miss","push_retry_status","recognition_loop","recognize_with_retries","send_status","sleep_interruptible","spawn_standalone_backend","write_error_json","write_now_playing_json"]};

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CAPTURE_RATE_HZ","CHUNK_SAMPLES","MAX_RING_SAMPLES","RING_SECONDS","SOFTWARE_GAIN"],"fn":["auto_detect_alsa_mic","capture_loop","downsample_48k_to_16k","f32_to_i16","normalized_rms","parse_arecord_card_line","resample_to_16k"],"struct":["AudioEngine"]};
