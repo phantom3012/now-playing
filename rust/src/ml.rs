@@ -15,7 +15,7 @@ use std::path::Path;
 use tracing::{info, warn};
 
 /// Default confidence threshold matching Python `music_detector.py:155`.
-pub const MUSIC_SCORE_THRESHOLD: f32 = 0.15;
+pub const MUSIC_SCORE_THRESHOLD: f32 = 0.30;
 /// Fallback normalized energy threshold when `libtensorflowlite_c.so` is absent.
 const FALLBACK_ENERGY_THRESHOLD: f32 = 0.012;
 
@@ -383,8 +383,8 @@ mod tests {
             #[cfg(feature = "tflite")]
             runtime: None,
         };
-        assert!(det.matches_yamnet_score(132, 0.25));
-        assert!(!det.matches_yamnet_score(132, 0.15));
+        assert!(det.matches_yamnet_score(132, 0.35));
+        assert!(!det.matches_yamnet_score(132, 0.29));
         assert!(!det.matches_yamnet_score(0, 0.99));
     }
 
