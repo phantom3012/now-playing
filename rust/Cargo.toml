@@ -7,17 +7,22 @@ license = "MIT"
 
 [dependencies]
 anyhow = "1.0"
+base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+crc32fast = "1.4"
+rustfft = "6.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 signal-hook = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ureq = { version = "2.12", features = ["json"] }
 
 # Display dependencies (enabled with `--features kmsdrm` on the Pi where libsdl2-dev is installed)
 [features]
 default = []
 kmsdrm = ["dep:sdl2", "dep:glow", "dep:image", "dep:fontdue"]
+tflite = []
 
 [dependencies.sdl2]
 version = "0.37"

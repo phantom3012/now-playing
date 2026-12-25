@@ -1,14 +1,18 @@
-//! Now Playing — Phase 1 Rust display daemon entrypoint.
+//! Now Playing — Rust display daemon & standalone native runtime entrypoint.
 
+mod app;
 #[cfg(feature = "kmsdrm")]
 mod assets;
+mod audio;
 mod config;
 mod ipc;
+mod ml;
 #[cfg(feature = "kmsdrm")]
 mod mosaic;
 mod protocol;
 #[cfg(feature = "kmsdrm")]
 mod renderer;
+mod shazam;
 #[cfg(feature = "kmsdrm")]
 mod text;
 mod wifi;
@@ -41,17 +45,19 @@ fn main() -> Result<()> {
         )
         .init();
 
+    let standalone = std::env::args().any(|arg| arg == "--standalone");
     let repo_root = std::env::current_dir()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
-    let config = Config::from_repo_root(repo_root);
+    let config = Config::from_repo_root(repo_root.clone());
     info!(
+        mode = if standalone { "standalone" } else { "ipc" },
         socket = %config.socket_path.display(),
         cache = %config.album_cache_dir.display(),
         resources = %config.resources_dir.display(),
         target_fps = config.target_fps,
-        "Starting now-playing-rs (Phase 1 display)"
+        "Starting now-playing-rs"
     );
 
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -59,7 +65,12 @@ fn main() -> Result<()> {
     flag::register(SIGTERM, Arc::clone(&shutdown))?;
 
     let (tx, rx) = mpsc::channel::<DisplayMessage>();
-    ipc::spawn_ipc_server(&config.socket_path, tx)?;
+    let _audio_guard = if standalone {
+        Some(app::spawn_standalone_backend(repo_root, tx, &shutdown))
+    } else {
+        ipc::spawn_ipc_server(&config.socket_path, tx)?;
+        None
+    };
 
     let wifi = WifiStatus::read();
     info!(
@@ -77,7 +88,7 @@ fn main() -> Result<()> {
     {
         while !shutdown.load(Ordering::Relaxed) {
             while let Ok(msg) = rx.try_recv() {
-                info!(?msg, "Received IPC message");
+                info!(?msg, "Received message");
             }
             std::thread::sleep(Duration::from_millis(16));
         }

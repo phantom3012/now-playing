@@ -168,8 +168,8 @@ class RustIPCDisplay:
             return
         self._last_rms_sent = now
         try:
-            rms = float(self.audio_rms_getter())
-            level = min(1.0, max(0.0, (rms - 0.004) * 30.0))
+            # audio_engine.current_rms is already normalized to 0.0..=1.0.
+            level = min(1.0, max(0.0, float(self.audio_rms_getter())))
             self._send({"type": "rms", "level": round(level, 4)})
         except Exception:
             pass

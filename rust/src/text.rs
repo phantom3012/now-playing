@@ -77,7 +77,7 @@ impl TextRenderer {
             cursor_x += m.advance_width;
         }
 
-        let pad_x = 2_usize;
+        let pad_x = 4_usize;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let width = cursor_x.ceil().max(1.0) as usize + pad_x * 2;
         if width == 0 || height == 0 {
@@ -114,7 +114,7 @@ impl TextRenderer {
                     let Ok(ux) = usize::try_from(dst_x) else {
                         continue;
                     };
-                    if ux >= width - pad_x {
+                    if ux < pad_x || ux >= width - pad_x {
                         continue;
                     }
                     let idx = (uy * width + ux) * 4;
@@ -132,5 +132,37 @@ impl TextRenderer {
             height: i32::try_from(height).unwrap_or(1),
             pixels,
         })
+    }
+}
+
+/// Applies a subtle lifted vertical gradient (`top -> bottom`) across the
+/// non-transparent pixels of a rasterized text bitmap (matching `screensaver.py`).
+pub fn apply_vertical_gradient(raster: &mut RasterizedText, top: Rgb, bottom: Rgb) {
+    let lift = |c: u8| -> f32 { f32::from(c) * 0.55 + 245.0 * 0.45 };
+    let (tr, tg, tb) = (lift(top[0]), lift(top[1]), lift(top[2]));
+    let (br, bg, bb) = (lift(bottom[0]), lift(bottom[1]), lift(bottom[2]));
+    let width = usize::try_from(raster.width.max(1)).unwrap_or(1);
+    let height = usize::try_from(raster.height.max(1)).unwrap_or(1);
+    #[allow(clippy::cast_precision_loss)]
+    let denom = (height.saturating_sub(1).max(1)) as f32;
+
+    for row in 0..height {
+        #[allow(clippy::cast_precision_loss)]
+        let frac = (row as f32 / denom).clamp(0.0, 1.0);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let red = (tr + (br - tr) * frac).round().clamp(0.0, 255.0) as u8;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let green = (tg + (bg - tg) * frac).round().clamp(0.0, 255.0) as u8;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let blue = (tb + (bb - tb) * frac).round().clamp(0.0, 255.0) as u8;
+        let row_start = row * width * 4;
+        for col in 0..width {
+            let idx = row_start + col * 4;
+            if idx + 3 < raster.pixels.len() && raster.pixels[idx + 3] > 0 {
+                raster.pixels[idx] = red;
+                raster.pixels[idx + 1] = green;
+                raster.pixels[idx + 2] = blue;
+            }
+        }
     }
 }
