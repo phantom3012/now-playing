@@ -11,7 +11,7 @@
 //!   mosaic tiles, and the top-right Wi-Fi indicator.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
@@ -1220,11 +1220,17 @@ impl SceneController {
         }
     }
 
-    fn step_fade(&mut self, dt: f32, gpu: &mut GpuState, tr: Option<&TextRenderer>) -> f32 {
+    fn step_fade(
+        &mut self,
+        dt: f32,
+        gpu: &mut GpuState,
+        tr: Option<&TextRenderer>,
+        mosaic: &mut MosaicState,
+    ) -> f32 {
         match self.fade_state {
             FadeState::None => {
                 if let Some(msg) = self.pending_msg.take() {
-                    self.apply_scene(msg, gpu, tr);
+                    self.apply_scene(msg, gpu, tr, mosaic);
                 }
                 0.0
             }
@@ -1233,7 +1239,7 @@ impl SceneController {
                 let alpha = smoothstep01(self.fade_progress);
                 if self.fade_progress >= 1.0 {
                     if let Some(msg) = self.pending_msg.take() {
-                        self.apply_scene(msg, gpu, tr);
+                        self.apply_scene(msg, gpu, tr, mosaic);
                     }
                     self.fade_progress = 0.0;
                     self.fade_state = FadeState::In;
@@ -1252,7 +1258,13 @@ impl SceneController {
         }
     }
 
-    fn apply_scene(&mut self, msg: DisplayMessage, gpu: &mut GpuState, tr: Option<&TextRenderer>) {
+    fn apply_scene(
+        &mut self,
+        msg: DisplayMessage,
+        gpu: &mut GpuState,
+        tr: Option<&TextRenderer>,
+        mosaic: &mut MosaicState,
+    ) {
         match msg {
             DisplayMessage::Clock => {
                 self.mode = ViewMode::Clock;
@@ -1300,6 +1312,9 @@ impl SceneController {
                 self.theme = resolved_theme;
                 gpu.update_gradient(&self.theme);
                 gpu.update_cover(cover_art_path.as_deref());
+                if let Some(ref p) = cover_art_path {
+                    mosaic.add_if_unique(PathBuf::from(p));
+                }
                 if let Some(text_r) = tr {
                     let meta = match (album.is_empty(), release_year.is_empty()) {
                         (false, false) => format!("{album} • {release_year}"),
@@ -1399,7 +1414,7 @@ pub fn run_gles2_loop(
             0.08
         };
         ctrl.smooth_rms += (ctrl.target_rms - ctrl.smooth_rms) * alpha_step;
-        let fade_overlay_alpha = ctrl.step_fade(dt, &mut gpu, text_renderer.as_ref());
+        let fade_overlay_alpha = ctrl.step_fade(dt, &mut gpu, text_renderer.as_ref(), &mut mosaic);
         if ctrl.mode == ViewMode::Clock {
             mosaic.update(dt);
         }

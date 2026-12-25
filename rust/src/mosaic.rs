@@ -40,16 +40,20 @@ pub struct MosaicTile {
 /// Manages the rotating bag of unique cached album covers and active tiles.
 pub struct MosaicState {
     paths: Vec<PathBuf>,
+    seen_hashes: HashSet<u64>,
+    seen_phashes: Vec<u64>,
     tiles: Vec<MosaicTile>,
     next_cursor: usize,
     seed: u64,
 }
 
-fn content_hash(path: &Path) -> Option<u64> {
+fn hash_cover_file(path: &Path) -> Option<(u64, Option<u64>)> {
     let bytes = fs::read(path).ok()?;
     let mut hasher = DefaultHasher::new();
     bytes.hash(&mut hasher);
-    Some(hasher.finish())
+    let exact = hasher.finish();
+    let visual = crate::assets::perceptual_hash_8x8(&bytes);
+    Some((exact, visual))
 }
 
 impl MosaicState {
@@ -69,22 +73,17 @@ impl MosaicState {
         }
         raw_paths.sort();
 
-        let mut seen = HashSet::new();
-        let mut paths = Vec::with_capacity(raw_paths.len());
-        for p in raw_paths {
-            if let Some(h) = content_hash(&p) {
-                if seen.insert(h) {
-                    paths.push(p);
-                }
-            }
-        }
-
         let mut state = Self {
-            paths,
+            paths: Vec::with_capacity(raw_paths.len()),
+            seen_hashes: HashSet::new(),
+            seen_phashes: Vec::new(),
             tiles: Vec::with_capacity(MAX_ACTIVE_TILES),
             next_cursor: 0,
             seed: 0x9E37_79B9_7F4A_7C15,
         };
+        for p in raw_paths {
+            state.add_if_unique(p);
+        }
 
         let count = state.paths.len().min(MAX_ACTIVE_TILES);
         for i in 0..count {
@@ -94,6 +93,32 @@ impl MosaicState {
             state.tiles.push(tile);
         }
         state
+    }
+
+    /// Adds `path` to the rotating mosaic pool if neither its exact byte hash
+    /// nor its 8x8 perceptual `aHash` (`Hamming <= 4`) matches an existing cover.
+    pub fn add_if_unique(&mut self, path: PathBuf) -> bool {
+        if self.paths.iter().any(|existing| existing == &path) {
+            return false;
+        }
+        let Some((exact, visual)) = hash_cover_file(&path) else {
+            return false;
+        };
+        if !self.seen_hashes.insert(exact) {
+            return false;
+        }
+        if let Some(vh) = visual {
+            if self
+                .seen_phashes
+                .iter()
+                .any(|&existing| (existing ^ vh).count_ones() <= 4)
+            {
+                return false;
+            }
+            self.seen_phashes.push(vh);
+        }
+        self.paths.push(path);
+        true
     }
 
     /// Returns the filesystem path for a cached image index.
