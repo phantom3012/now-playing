@@ -30,6 +30,10 @@ pub struct Config {
     pub display_mode: DisplayMode,
     /// Software brightness multiplier (`0.1..=1.0`).
     pub brightness: f32,
+    /// Software microphone gain multiplier (`0.1..=6.0`).
+    pub mic_gain: f32,
+    /// `YAMNet` music confidence threshold (`0.05..=0.95`).
+    pub yamnet_threshold: f32,
 }
 
 impl Config {
@@ -43,6 +47,8 @@ impl Config {
             target_fps: 60,
             display_mode: DisplayMode::Standard,
             brightness: 0.50,
+            mic_gain: 1.8,
+            yamnet_threshold: 0.30,
         }
     }
 }
