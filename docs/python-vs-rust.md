@@ -11,11 +11,11 @@ Measured on live hardware (`BCM2837` Cortex-A53, `905 MB` RAM, native **`2048×1
 | Metric | Python (`v1.0.0-python`) | Rust (`main` / `v2.0.0-rust`) |
 |--------|--------------------------|-------------------------------|
 | **Rendering stack** | Pygame (CPU/software SDL blits) | OpenGL ES 2.0 (`glow` + `sdl2` `kmsdrm`) |
-| **Native 2K (`2048×1152`) FPS** | Bottlenecked on CPU compositing | **`58.4–59.8 FPS`** (steady VSync) |
-| **Live CPU usage (out of 400%)** | Heavily loaded across main loop | **`~17–23%`** total across 4 cores |
-| **Memory (RSS)** | Higher (CPython + Pygame + NumPy) | **`~151–168 MB`** (`>600 MB` free) |
+| **Native 2K (`2048×1152`) FPS** | Software SDL blits | **`58.4–59.8 FPS`** (steady VSync) |
+| **Live CPU usage (out of 400%)** | **`66.4%`** (`python/main.py`) | **`~17–23%`** total across 4 cores (**~3× lower**) |
+| **Memory (RSS)** | **`201 MB`** (`205,608 KB`) | **`~148–164 MB`** (**~25% less**, `>600 MB` free) |
 | **Binary / Runtime** | Python 3.11 + `.venv` | **`4.2 MB`** stripped binary (zero Python) |
-| **Cold start to first frame** | Several seconds | **`~0.25s`** to native 2K GLES2 window |
+| **Startup to render loop** | **`7.5s`** (`main.py` measured) | **`~0.25s`** (**~30× faster**) |
 | **Audio capture** | `arecord` `48 kHz` mono `S16_LE` | `arecord` `48 kHz` mono `S16_LE` (`12s` ring) |
 | **ML gate** | `tflite_runtime` `YAMNet` (`num_threads=2`) | Direct `libtensorflowlite_c.so` FFI (`num_threads=2`) |
 | **Shazam fingerprinting** | `shazamio` + `shazamio_core` | Pure-Rust SongRec/`shazamio_core` TLV (`rustfft` + `crc32fast`) |

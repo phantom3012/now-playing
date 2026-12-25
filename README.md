@@ -13,14 +13,14 @@
 An always-on Raspberry Pi music display that listens to the room, screens audio locally with **YAMNet**, identifies playing tracks via a reverse-engineered Shazam API, and renders crisp album art at native **`2048×1152@60`** directly over `kmsdrm` (no desktop environment required). When the room is quiet, it transitions smoothly into a clock screensaver surrounded by a drifting collage of opaque album covers.
 
 This repository ships **two complete versions**:
-- **Rust (`main`, default on boot)** — `4.2 MB` standalone binary, OpenGL ES 2.0, **`~59 FPS`** at `2048×1152`, **`~17–23%` CPU**, zero Python at runtime.
+- **Rust (`main`, default on boot)** — `4.2 MB` standalone binary, OpenGL ES 2.0, **`~59 FPS`** at `2048×1152`, **`~17–23%` CPU** (vs. `66.4%` in Python), zero Python at runtime.
 - **Python (`v1.0.0-python` tag / `./run.sh`)** — original Pygame + `shazamio` implementation, preserved intact.
 
 ---
 
 ## Screenshots — Rust vs. Python
 
-Side-by-side comparison across the full recognition lifecycle (Rust captures at native **`2048×1152@60`** via `SIGUSR1`; Python captures from `v1.0.0-python`).
+Side-by-side comparison across the full recognition lifecycle. Status screens (*Listening*, *Not recognized*, *Now Playing*) cycle randomly through the persisted 20-album palette history (`recent_themes.json`).
 
 | Screen | Rust (`main` / `v2.0.0-rust`) | Python (`v1.0.0-python`) |
 |--------|-------------------------------|--------------------------|
@@ -38,8 +38,9 @@ Side-by-side comparison across the full recognition lifecycle (Rust captures at 
 | | Rust (`main`, **default**) | Python (`v1.0.0-python`) |
 |---|---|---|
 | **Display** | OpenGL ES 2.0 (`kmsdrm`) | Pygame (software blits) |
-| **Native 2K FPS** | **`58.4–59.8 FPS`** | CPU-bound |
-| **CPU / RAM** | **`~17–23%`** CPU · **`~160 MB`** RSS | Much higher (CPython + NumPy) |
+| **Startup to first frame** | **`~0.25s`** | **`7.5s`** |
+| **CPU / RAM** | **`~17–23%`** CPU · **`~148–164 MB`** RSS | **`66.4%`** CPU · **`201 MB`** RSS |
+| **Native 2K FPS** | **`58.4–59.8 FPS`** (GLES2 VSync) | Software SDL blits |
 | **ML / Shazam** | Native `libtensorflowlite_c.so` + pure-Rust TLV | `tflite_runtime` + `shazamio_core` |
 | **Launch command** | `./run_rust.sh` | `./run.sh` |
 | **Runtime tuning** | `--display`, `--brightness`, `--mic-gain`, `--yamnet-threshold` | Edit source files |

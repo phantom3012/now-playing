@@ -874,6 +874,7 @@ impl GpuState {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn draw_track_layer(&self, p: &SceneParams<'_>) {
         let sleeve_x = -0.44_f32;
         let sleeve_y = 0.0_f32;
@@ -899,6 +900,38 @@ impl GpuState {
         );
 
         if p.display_mode == DisplayMode::Vinyl {
+            // Large spinning theme-tinted vinyl platter with spinning center label artwork.
+            let platter_half_h = sleeve_half_h * 1.12;
+            let platter_half_w = platter_half_h / self.aspect;
+            self.draw_quad(
+                self.shadow_tex,
+                (
+                    sleeve_x + 0.014,
+                    sleeve_y - 0.030,
+                    platter_half_w * 1.08,
+                    platter_half_h * 1.08,
+                ),
+                0.0,
+                (1.0, 1.0, 1.0, 1.0),
+            );
+            self.draw_quad(
+                self.vinyl_tex,
+                (sleeve_x, sleeve_y, platter_half_w, platter_half_h),
+                p.vinyl_angle,
+                (pr * 0.70 + 0.30, pg * 0.70 + 0.30, pb * 0.70 + 0.30, 1.0),
+            );
+            if let Some(cover) = self.cover_tex {
+                let label_h = platter_half_h * 0.44;
+                let label_w = label_h / self.aspect;
+                self.draw_quad(
+                    cover,
+                    (sleeve_x, sleeve_y, label_w, label_h),
+                    p.vinyl_angle,
+                    (1.0, 1.0, 1.0, 1.0),
+                );
+            }
+        } else {
+            // Theme-tinted peeking vinyl behind the album sleeve (matching Python album_sleeve.py).
             let vinyl_half_h = sleeve_half_h * 0.90;
             let vinyl_half_w = vinyl_half_h / self.aspect;
             self.draw_quad(
@@ -910,38 +943,38 @@ impl GpuState {
                     vinyl_half_h,
                 ),
                 p.vinyl_angle,
-                (1.0, 1.0, 1.0, 1.0),
+                (pr * 0.85 + 0.15, pg * 0.85 + 0.15, pb * 0.85 + 0.15, 1.0),
             );
-        }
 
-        let shadow_half_h = sleeve_half_h * 1.18;
-        let shadow_half_w = shadow_half_h / self.aspect;
-        self.draw_quad(
-            self.shadow_tex,
-            (
-                sleeve_x + 0.012,
-                sleeve_y - 0.032,
-                shadow_half_w,
-                shadow_half_h,
-            ),
-            0.0,
-            (1.0, 1.0, 1.0, 1.0),
-        );
-
-        if let Some(cover) = self.cover_tex {
+            let shadow_half_h = sleeve_half_h * 1.18;
+            let shadow_half_w = shadow_half_h / self.aspect;
             self.draw_quad(
-                cover,
-                (sleeve_x, sleeve_y, sleeve_half_w, sleeve_half_h),
+                self.shadow_tex,
+                (
+                    sleeve_x + 0.012,
+                    sleeve_y - 0.032,
+                    shadow_half_w,
+                    shadow_half_h,
+                ),
                 0.0,
                 (1.0, 1.0, 1.0, 1.0),
             );
-        } else {
-            self.draw_quad(
-                self.white_tex,
-                (sleeve_x, sleeve_y, sleeve_half_w, sleeve_half_h),
-                0.0,
-                (pr, pg, pb, 1.0),
-            );
+
+            if let Some(cover) = self.cover_tex {
+                self.draw_quad(
+                    cover,
+                    (sleeve_x, sleeve_y, sleeve_half_w, sleeve_half_h),
+                    0.0,
+                    (1.0, 1.0, 1.0, 1.0),
+                );
+            } else {
+                self.draw_quad(
+                    self.white_tex,
+                    (sleeve_x, sleeve_y, sleeve_half_w, sleeve_half_h),
+                    0.0,
+                    (pr, pg, pb, 1.0),
+                );
+            }
         }
 
         let text_x = sleeve_x + sleeve_half_w + 0.09;
