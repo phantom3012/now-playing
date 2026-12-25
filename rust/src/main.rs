@@ -45,16 +45,18 @@ fn main() -> Result<()> {
         )
         .init();
 
-    let (standalone, display_mode) = parse_cli_args();
+    let (standalone, display_mode, brightness) = parse_cli_args();
     let repo_root = std::env::current_dir()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
     let mut config = Config::from_repo_root(repo_root.clone());
     config.display_mode = display_mode;
+    config.brightness = brightness;
     info!(
         mode = if standalone { "standalone" } else { "ipc" },
         display = ?config.display_mode,
+        brightness = format!("{:.0}%", config.brightness * 100.0),
         socket = %config.socket_path.display(),
         cache = %config.album_cache_dir.display(),
         resources = %config.resources_dir.display(),
@@ -100,28 +102,43 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn parse_cli_args() -> (bool, DisplayMode) {
+fn parse_cli_args() -> (bool, DisplayMode, f32) {
     let mut standalone = false;
     let mut display_mode = DisplayMode::Standard;
+    let mut brightness = std::env::var("NOWPLAYING_BRIGHTNESS")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+        .unwrap_or(0.50)
+        .clamp(0.1, 1.0);
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
         if arg == "--standalone" {
             standalone = true;
         } else if arg == "--display" {
             if let Some(val) = iter.next() {
-                if val.eq_ignore_ascii_case("vinyl") {
-                    display_mode = DisplayMode::Vinyl;
+                display_mode = if val.eq_ignore_ascii_case("vinyl") {
+                    DisplayMode::Vinyl
                 } else {
-                    display_mode = DisplayMode::Standard;
-                }
+                    DisplayMode::Standard
+                };
             }
         } else if let Some(val) = arg.strip_prefix("--display=") {
-            if val.eq_ignore_ascii_case("vinyl") {
-                display_mode = DisplayMode::Vinyl;
+            display_mode = if val.eq_ignore_ascii_case("vinyl") {
+                DisplayMode::Vinyl
             } else {
-                display_mode = DisplayMode::Standard;
+                DisplayMode::Standard
+            };
+        } else if arg == "--brightness" {
+            if let Some(val) = iter.next() {
+                if let Ok(b) = val.parse::<f32>() {
+                    brightness = b.clamp(0.1, 1.0);
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--brightness=") {
+            if let Ok(b) = val.parse::<f32>() {
+                brightness = b.clamp(0.1, 1.0);
             }
         }
     }
-    (standalone, display_mode)
+    (standalone, display_mode, brightness)
 }

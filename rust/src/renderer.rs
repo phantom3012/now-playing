@@ -318,6 +318,7 @@ struct SceneParams<'a> {
     osc: f32,
     smooth_rms: f32,
     fade_overlay_alpha: f32,
+    brightness: f32,
     vinyl_angle: f32,
     spinner_angle: f32,
     refreshing: bool,
@@ -860,13 +861,15 @@ impl GpuState {
             }
         }
 
-        // Smoothstep dip-to-black veil matching Python's `display_base.py`.
-        if p.fade_overlay_alpha > 0.004 {
+        // Combine software brightness dimmer and smoothstep dip-to-black veil in one pass.
+        let dim_alpha = (1.0 - p.brightness.clamp(0.1, 1.0)).clamp(0.0, 0.9);
+        let overlay_alpha = 1.0 - (1.0 - dim_alpha) * (1.0 - p.fade_overlay_alpha.clamp(0.0, 1.0));
+        if overlay_alpha > 0.004 {
             self.draw_quad(
                 self.white_tex,
                 (0.0, 0.0, 1.0, 1.0),
                 0.0,
-                (0.0, 0.0, 0.0, p.fade_overlay_alpha),
+                (0.0, 0.0, 0.0, overlay_alpha),
             );
         }
     }
@@ -1409,6 +1412,7 @@ pub fn run_gles2_loop(
             osc: (elapsed_s * 0.22).sin() * 0.22,
             smooth_rms: ctrl.smooth_rms,
             fade_overlay_alpha,
+            brightness: config.brightness,
             vinyl_angle: elapsed_s * 0.65,
             spinner_angle: -elapsed_s * 4.2,
             refreshing: ctrl.refreshing,

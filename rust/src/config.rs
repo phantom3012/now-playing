@@ -28,6 +28,8 @@ pub struct Config {
     pub target_fps: u32,
     /// Selected display layout (`standard` or `vinyl`).
     pub display_mode: DisplayMode,
+    /// Software brightness multiplier (`0.1..=1.0`).
+    pub brightness: f32,
 }
 
 impl Config {
@@ -40,6 +42,7 @@ impl Config {
             resources_dir: root.join("resources"),
             target_fps: 60,
             display_mode: DisplayMode::Standard,
+            brightness: 0.50,
         }
     }
 }
