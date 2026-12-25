@@ -18,18 +18,18 @@ This repository ships **two complete versions**:
 
 ---
 
-## Screenshots
+## Screenshots — Rust vs. Python
 
-### Native Rust (`2048×1152@60`, `50%` brightness, opaque mosaic + gradient clock/date)
+Side-by-side comparison across the full recognition lifecycle (Rust captures at native **`2048×1152@60`** via `SIGUSR1`; Python captures from `v1.0.0-python`).
 
-![Rust clock screensaver](demo-images/rust-clock-screensaver.png)
-
-### Recognition Flow & Layouts
-
-![Listening to the room](demo-images/01-listening.png)
-![Now Playing](demo-images/02-now-playing.png)
-![Album sleeve engine](demo-images/03-album-sleeve.png)
-![Spinning vinyl engine](demo-images/04-spinning-vinyl.png)
+| Screen | Rust (`main` / `v2.0.0-rust`) | Python (`v1.0.0-python`) |
+|--------|-------------------------------|--------------------------|
+| **Clock screensaver** | ![Rust clock](demo-images/rust-05-clock.png) | ![Python clock](demo-images/05a-clock-screensaver.png) |
+| **Listening to room** | ![Rust listening](demo-images/rust-01-listening.png) | ![Python listening](demo-images/01-listening.png) |
+| **Not recognized / retrying** | ![Rust not recognized](demo-images/rust-02-not-recognized.png) | *No capture in `v1.0.0-python`* |
+| **Now Playing** | ![Rust now playing](demo-images/rust-03-now-playing.png) | ![Python now playing](demo-images/02-now-playing.png) |
+| **Active song (sleeve)** | ![Rust song](demo-images/rust-04-song-standard.png) | ![Python song](demo-images/03-album-sleeve.png) |
+| **Spinning vinyl (`--display vinyl`)** | *Same disc rendered behind sleeve* | ![Python vinyl](demo-images/04-spinning-vinyl.png) |
 
 ---
 
