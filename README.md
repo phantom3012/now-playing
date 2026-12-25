@@ -29,7 +29,7 @@ Side-by-side comparison across the full recognition lifecycle (Rust captures at 
 | **Not recognized / retrying** | ![Rust not recognized](demo-images/rust-02-not-recognized.png) | *No capture in `v1.0.0-python`* |
 | **Now Playing** | ![Rust now playing](demo-images/rust-03-now-playing.png) | ![Python now playing](demo-images/02-now-playing.png) |
 | **Active song (sleeve)** | ![Rust song](demo-images/rust-04-song-standard.png) | ![Python song](demo-images/03-album-sleeve.png) |
-| **Spinning vinyl (`--display vinyl`)** | *Same disc rendered behind sleeve* | ![Python vinyl](demo-images/04-spinning-vinyl.png) |
+| **Spinning vinyl (`--display vinyl`)** | ![Rust vinyl](demo-images/rust-04b-song-vinyl.png) | ![Python vinyl](demo-images/04-spinning-vinyl.png) |
 
 ---
 
