@@ -31,8 +31,8 @@ use crate::common::config::{Config, DisplayMode};
 use crate::common::protocol::{DisplayMessage, Rgb, ThemeColors};
 use crate::common::wifi::WifiStatus;
 use crate::display::assets::{
-    self, GLOW_TEX_SIZE, GRADIENT_TEX_WIDTH, SHADOW_TEX_SIZE, SPINNER_TEX_SIZE, VINYL_TEX_SIZE,
-    WIFI_TEX_HEIGHT, WIFI_TEX_WIDTH,
+    self, GLOW_TEX_SIZE, GRADIENT_TEX_WIDTH, SHADOW_TEX_SIZE, SPINNER_TEX_SIZE,
+    TURNTABLE_SPAN_FACTOR, TURNTABLE_TEX_SIZE, VINYL_TEX_SIZE, WIFI_TEX_HEIGHT, WIFI_TEX_WIDTH,
 };
 use crate::display::mosaic::MosaicState;
 use crate::display::text::{RasterizedText, TextRenderer};
@@ -293,11 +293,14 @@ struct GpuState {
     quad_u_color: Option<glow::UniformLocation>,
     glow_tex: glow::Texture,
     shadow_tex: glow::Texture,
+    circle_shadow_tex: glow::Texture,
+    turntable_tex: glow::Texture,
     vinyl_tex: glow::Texture,
     spinner_tex: glow::Texture,
     wifi_tex: glow::Texture,
     white_tex: glow::Texture,
     cover_tex: Option<glow::Texture>,
+    cover_disc_tex: Option<glow::Texture>,
     title_tex: Option<TexAsset>,
     artist_tex: Option<TexAsset>,
     meta_tex: Option<TexAsset>,
@@ -382,6 +385,22 @@ impl GpuState {
                 clamp,
                 &assets::build_shadow_texture(),
             )?;
+            let circle_shadow_tex = create_rgba_texture(
+                &gl,
+                SHADOW_TEX_SIZE,
+                SHADOW_TEX_SIZE,
+                clamp,
+                clamp,
+                &assets::build_circle_shadow_texture(),
+            )?;
+            let turntable_tex = create_rgba_texture(
+                &gl,
+                TURNTABLE_TEX_SIZE,
+                TURNTABLE_TEX_SIZE,
+                clamp,
+                clamp,
+                &assets::build_turntable_hardware_texture(),
+            )?;
             let vinyl_tex = create_rgba_texture(
                 &gl,
                 VINYL_TEX_SIZE,
@@ -439,11 +458,14 @@ impl GpuState {
                 quad_u_color,
                 glow_tex,
                 shadow_tex,
+                circle_shadow_tex,
+                turntable_tex,
                 vinyl_tex,
                 spinner_tex,
                 wifi_tex,
                 white_tex,
                 cover_tex: None,
+                cover_disc_tex: None,
                 title_tex: None,
                 artist_tex: None,
                 meta_tex: None,
@@ -524,19 +546,31 @@ impl GpuState {
                 self.gl.delete_texture(old);
             }
         }
+        if let Some(old) = self.cover_disc_tex.take() {
+            unsafe {
+                self.gl.delete_texture(old);
+            }
+        }
         let Some(p) = path else {
-            return;
-        };
-        let Ok(pixels) = assets::load_album_png(Path::new(p), ALBUM_TEX_SIZE, true) else {
-            warn!(path = p, "failed to load album cover image");
             return;
         };
         let clamp = glow::CLAMP_TO_EDGE.cast_signed();
         let size_i32 = ALBUM_TEX_SIZE.cast_signed();
-        if let Ok(tex) =
-            unsafe { create_rgba_texture(&self.gl, size_i32, size_i32, clamp, clamp, &pixels) }
-        {
-            self.cover_tex = Some(tex);
+        if let Ok(pixels) = assets::load_album_png(Path::new(p), ALBUM_TEX_SIZE, true) {
+            if let Ok(tex) =
+                unsafe { create_rgba_texture(&self.gl, size_i32, size_i32, clamp, clamp, &pixels) }
+            {
+                self.cover_tex = Some(tex);
+            }
+        } else {
+            warn!(path = p, "failed to load album cover image");
+        }
+        if let Ok(disc_px) = assets::load_album_circle_disc(Path::new(p), ALBUM_TEX_SIZE) {
+            if let Ok(tex) =
+                unsafe { create_rgba_texture(&self.gl, size_i32, size_i32, clamp, clamp, &disc_px) }
+            {
+                self.cover_disc_tex = Some(tex);
+            }
         }
     }
 
@@ -900,36 +934,41 @@ impl GpuState {
         );
 
         if p.display_mode == DisplayMode::Vinyl {
-            // Large spinning theme-tinted vinyl platter with spinning center label artwork.
-            let platter_half_h = sleeve_half_h * 1.12;
-            let platter_half_w = platter_half_h / self.aspect;
+            // Exact 1:1 port of Python spinning_vinyl.py: circular shadow + full-bleed
+            // spinning picture-disc + belt-drive pulley & articulated tonearm overlay.
+            let disc_half_h = sleeve_half_h * 1.02;
+            let disc_half_w = disc_half_h / self.aspect;
+            let shadow_h = disc_half_h * 1.18;
+            let shadow_w = shadow_h / self.aspect;
             self.draw_quad(
-                self.shadow_tex,
-                (
-                    sleeve_x + 0.014,
-                    sleeve_y - 0.030,
-                    platter_half_w * 1.08,
-                    platter_half_h * 1.08,
-                ),
+                self.circle_shadow_tex,
+                (sleeve_x + 0.010, sleeve_y - 0.018, shadow_w, shadow_h),
                 0.0,
                 (1.0, 1.0, 1.0, 1.0),
             );
-            self.draw_quad(
-                self.vinyl_tex,
-                (sleeve_x, sleeve_y, platter_half_w, platter_half_h),
-                p.vinyl_angle,
-                (pr * 0.70 + 0.30, pg * 0.70 + 0.30, pb * 0.70 + 0.30, 1.0),
-            );
-            if let Some(cover) = self.cover_tex {
-                let label_h = platter_half_h * 0.44;
-                let label_w = label_h / self.aspect;
+            if let Some(disc) = self.cover_disc_tex {
                 self.draw_quad(
-                    cover,
-                    (sleeve_x, sleeve_y, label_w, label_h),
+                    disc,
+                    (sleeve_x, sleeve_y, disc_half_w, disc_half_h),
                     p.vinyl_angle,
                     (1.0, 1.0, 1.0, 1.0),
                 );
+            } else {
+                self.draw_quad(
+                    self.vinyl_tex,
+                    (sleeve_x, sleeve_y, disc_half_w, disc_half_h),
+                    p.vinyl_angle,
+                    (pr * 0.70 + 0.30, pg * 0.70 + 0.30, pb * 0.70 + 0.30, 1.0),
+                );
             }
+            let tt_h = disc_half_h * TURNTABLE_SPAN_FACTOR;
+            let tt_w = tt_h / self.aspect;
+            self.draw_quad(
+                self.turntable_tex,
+                (sleeve_x, sleeve_y, tt_w, tt_h),
+                0.0,
+                (1.0, 1.0, 1.0, 1.0),
+            );
         } else {
             // Theme-tinted peeking vinyl behind the album sleeve (matching Python album_sleeve.py).
             let vinyl_half_h = sleeve_half_h * 0.90;
@@ -1069,6 +1108,11 @@ impl Drop for GpuState {
             if let Some(tex) = self.cover_tex.take() {
                 self.gl.delete_texture(tex);
             }
+            if let Some(tex) = self.cover_disc_tex.take() {
+                self.gl.delete_texture(tex);
+            }
+            self.gl.delete_texture(self.circle_shadow_tex);
+            self.gl.delete_texture(self.turntable_tex);
             self.gl.delete_texture(self.white_tex);
             self.gl.delete_texture(self.wifi_tex);
             self.gl.delete_texture(self.spinner_tex);

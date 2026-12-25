@@ -424,3 +424,413 @@ pub fn perceptual_hash_8x8(bytes: &[u8]) -> Option<u64> {
     }
     Some(hash)
 }
+
+/// Dimension of the pre-baked turntable hardware overlay (`belt drive + tonearm`).
+pub const TURNTABLE_TEX_SIZE: i32 = 1024;
+/// Relative span of the turntable overlay compared to the record diameter.
+pub const TURNTABLE_SPAN_FACTOR: f32 = 1.65;
+
+/// Loads an album cover as a circular picture-disc vinyl texture with a black rim.
+pub fn load_album_circle_disc(path: &Path, target_size: u32) -> Result<Vec<u8>> {
+    let mut pixels = load_album_png(path, target_size, false)?;
+    #[allow(clippy::cast_precision_loss)]
+    let size_f = target_size as f32;
+    let center = size_f * 0.5;
+    let radius = size_f * 0.5;
+    let rim_w = (size_f * 0.012).max(3.0);
+
+    for y in 0..target_size {
+        for x in 0..target_size {
+            #[allow(clippy::cast_precision_loss)]
+            let dx = (x as f32 + 0.5) - center;
+            #[allow(clippy::cast_precision_loss)]
+            let dy = (y as f32 + 0.5) - center;
+            let dist = dx.hypot(dy);
+            let idx = ((y * target_size + x) * 4) as usize;
+
+            if dist > radius + 0.5 {
+                pixels[idx + 3] = 0;
+            } else if dist >= radius - rim_w {
+                pixels[idx] = 15;
+                pixels[idx + 1] = 15;
+                pixels[idx + 2] = 15;
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let a = ((radius + 0.5 - dist).clamp(0.0, 1.0) * 255.0) as u8;
+                pixels[idx + 3] = a;
+            } else if dist >= radius - rim_w - 1.5 {
+                pixels[idx] = 40;
+                pixels[idx + 1] = 40;
+                pixels[idx + 2] = 40;
+                pixels[idx + 3] = 255;
+            }
+        }
+    }
+    Ok(pixels)
+}
+
+/// Pre-bakes a soft circular drop shadow matching `display_utils.create_circular_shadow`.
+pub fn build_circle_shadow_texture() -> Vec<u8> {
+    let size = usize::try_from(SHADOW_TEX_SIZE).unwrap_or(192);
+    let mut pixels = vec![0_u8; size * size * 4];
+    #[allow(clippy::cast_precision_loss)]
+    let size_f = size as f32;
+    let center = size_f * 0.5;
+    let max_r = size_f * 0.5;
+    let inner_r = size_f * 0.38;
+
+    for y in 0..size {
+        for x in 0..size {
+            #[allow(clippy::cast_precision_loss)]
+            let dx = (x as f32 + 0.5) - center;
+            #[allow(clippy::cast_precision_loss)]
+            let dy = (y as f32 + 0.5) - center;
+            let dist = dx.hypot(dy);
+            let alpha = if dist <= inner_r {
+                0.55_f32
+            } else if dist < max_r {
+                let t = (dist - inner_r) / (max_r - inner_r);
+                let s = 1.0 - t;
+                s * s * 0.55
+            } else {
+                0.0
+            };
+            let idx = (y * size + x) * 4;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let a = (alpha * 255.0).round() as u8;
+            pixels[idx + 3] = a;
+        }
+    }
+    pixels
+}
+
+fn blend_px(buf: &mut [u8], size: i32, x: i32, y: i32, rgba: [u8; 4], cov: f32) {
+    if x < 0 || y < 0 || x >= size || y >= size || cov <= 0.0 {
+        return;
+    }
+    #[allow(clippy::cast_sign_loss)]
+    let idx = ((y * size + x) * 4) as usize;
+    let sa = (f32::from(rgba[3]) / 255.0) * cov.clamp(0.0, 1.0);
+    let da = f32::from(buf[idx + 3]) / 255.0;
+    let oa = sa + da * (1.0 - sa);
+    if oa <= 1.0e-5 {
+        return;
+    }
+    for c in 0..3 {
+        let sc = f32::from(rgba[c]) / 255.0;
+        let dc = f32::from(buf[idx + c]) / 255.0;
+        let oc = (sc * sa + dc * da * (1.0 - sa)) / oa;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            buf[idx + c] = (oc * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    {
+        buf[idx + 3] = (oa * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+fn draw_disc_aa(buf: &mut [u8], size: i32, cx: f32, cy: f32, r: f32, rgba: [u8; 4]) {
+    #[allow(clippy::cast_possible_truncation)]
+    let (x0, x1) = ((cx - r - 2.0).floor() as i32, (cx + r + 2.0).ceil() as i32);
+    #[allow(clippy::cast_possible_truncation)]
+    let (y0, y1) = ((cy - r - 2.0).floor() as i32, (cy + r + 2.0).ceil() as i32);
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            #[allow(clippy::cast_precision_loss)]
+            let dist = ((x as f32 + 0.5) - cx).hypot((y as f32 + 0.5) - cy);
+            let cov = (r + 0.5 - dist).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                blend_px(buf, size, x, y, rgba, cov);
+            }
+        }
+    }
+}
+
+fn draw_ring_aa(buf: &mut [u8], size: i32, cx: f32, cy: f32, r: f32, width: f32, rgba: [u8; 4]) {
+    let half = width * 0.5;
+    #[allow(clippy::cast_possible_truncation)]
+    let (x0, x1) = (
+        (cx - r - half - 2.0).floor() as i32,
+        (cx + r + half + 2.0).ceil() as i32,
+    );
+    #[allow(clippy::cast_possible_truncation)]
+    let (y0, y1) = (
+        (cy - r - half - 2.0).floor() as i32,
+        (cy + r + half + 2.0).ceil() as i32,
+    );
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            #[allow(clippy::cast_precision_loss)]
+            let dist = ((x as f32 + 0.5) - cx).hypot((y as f32 + 0.5) - cy);
+            let edge = (dist - r).abs();
+            let cov = (half + 0.5 - edge).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                blend_px(buf, size, x, y, rgba, cov);
+            }
+        }
+    }
+}
+
+fn draw_segment_aa(
+    buf: &mut [u8],
+    size: i32,
+    p0: (f32, f32),
+    p1: (f32, f32),
+    width: f32,
+    rgba: [u8; 4],
+) {
+    let half = width * 0.5;
+    let dx = p1.0 - p0.0;
+    let dy = p1.1 - p0.1;
+    let len_sq = dx * dx + dy * dy;
+    if len_sq < 1.0e-5 {
+        return;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let x0 = (p0.0.min(p1.0) - half - 2.0).floor() as i32;
+    #[allow(clippy::cast_possible_truncation)]
+    let x1 = (p0.0.max(p1.0) + half + 2.0).ceil() as i32;
+    #[allow(clippy::cast_possible_truncation)]
+    let y0 = (p0.1.min(p1.1) - half - 2.0).floor() as i32;
+    #[allow(clippy::cast_possible_truncation)]
+    let y1 = (p0.1.max(p1.1) + half + 2.0).ceil() as i32;
+
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            #[allow(clippy::cast_precision_loss)]
+            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+            let t = (((px - p0.0) * dx + (py - p0.1) * dy) / len_sq).clamp(0.0, 1.0);
+            let proj_x = p0.0 + t * dx;
+            let proj_y = p0.1 + t * dy;
+            let dist = (px - proj_x).hypot(py - proj_y);
+            let cov = (half + 0.5 - dist).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                blend_px(buf, size, x, y, rgba, cov);
+            }
+        }
+    }
+}
+
+fn draw_rotated_box_aa(
+    buf: &mut [u8],
+    size: i32,
+    center: (f32, f32),
+    half_len: f32,
+    half_wid: f32,
+    dir: (f32, f32),
+    rgba: [u8; 4],
+) {
+    let perp = (-dir.1, dir.0);
+    let extent = half_len.hypot(half_wid) + 2.0;
+    #[allow(clippy::cast_possible_truncation)]
+    let (x0, x1) = (
+        (center.0 - extent).floor() as i32,
+        (center.0 + extent).ceil() as i32,
+    );
+    #[allow(clippy::cast_possible_truncation)]
+    let (y0, y1) = (
+        (center.1 - extent).floor() as i32,
+        (center.1 + extent).ceil() as i32,
+    );
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            #[allow(clippy::cast_precision_loss)]
+            let rx = (x as f32 + 0.5) - center.0;
+            #[allow(clippy::cast_precision_loss)]
+            let ry = (y as f32 + 0.5) - center.1;
+            let u = (rx * dir.0 + ry * dir.1).abs();
+            let v = (rx * perp.0 + ry * perp.1).abs();
+            let cov_u = (half_len + 0.5 - u).clamp(0.0, 1.0);
+            let cov_v = (half_wid + 0.5 - v).clamp(0.0, 1.0);
+            let cov = cov_u.min(cov_v);
+            if cov > 0.0 {
+                blend_px(buf, size, x, y, rgba, cov);
+            }
+        }
+    }
+}
+
+/// Pre-bakes the exact Python `spinning_vinyl.py` belt-drive motor, drive belt,
+/// counterweight, gimbal pivot, brushed tonearm, headshell, and red stylus tip.
+#[allow(clippy::too_many_lines)]
+pub fn build_turntable_hardware_texture() -> Vec<u8> {
+    let size = TURNTABLE_TEX_SIZE;
+    let total = usize::try_from(size * size * 4).unwrap_or(0);
+    let mut buf = vec![0_u8; total];
+    #[allow(clippy::cast_precision_loss)]
+    let size_f = size as f32;
+    let cx = size_f * 0.5;
+    let cy = size_f * 0.5;
+    let art_size = size_f / TURNTABLE_SPAN_FACTOR;
+    let record_r = art_size * 0.5;
+
+    // --- 1. Belt-drive motor pulley (upper-left) & two tangent belt strands ---
+    let pulley_r = (art_size * 0.07).max(12.0);
+    let pulley_x = cx - art_size * 0.45;
+    let pulley_y = cy - art_size * 0.47;
+    let base_angle = (pulley_y - cy).atan2(pulley_x - cx);
+    let wrap_spread = 55.0_f32.to_radians();
+    let pulley_wrap = 80.0_f32.to_radians();
+
+    let r_top = (
+        cx + (base_angle + wrap_spread).cos() * record_r,
+        cy + (base_angle + wrap_spread).sin() * record_r,
+    );
+    let r_bot = (
+        cx + (base_angle - wrap_spread).cos() * record_r,
+        cy + (base_angle - wrap_spread).sin() * record_r,
+    );
+    let p_top = (
+        pulley_x + (base_angle + pulley_wrap).cos() * pulley_r,
+        pulley_y + (base_angle + pulley_wrap).sin() * pulley_r,
+    );
+    let p_bot = (
+        pulley_x + (base_angle - pulley_wrap).cos() * pulley_r,
+        pulley_y + (base_angle - pulley_wrap).sin() * pulley_r,
+    );
+
+    draw_segment_aa(&mut buf, size, p_top, r_top, 6.0, [25, 25, 28, 255]);
+    draw_segment_aa(&mut buf, size, p_bot, r_bot, 6.0, [25, 25, 28, 255]);
+    draw_ring_aa(
+        &mut buf,
+        size,
+        pulley_x,
+        pulley_y,
+        pulley_r,
+        6.0,
+        [25, 25, 28, 255],
+    );
+    draw_disc_aa(
+        &mut buf,
+        size,
+        pulley_x,
+        pulley_y,
+        pulley_r,
+        [15, 15, 17, 255],
+    );
+    draw_ring_aa(
+        &mut buf,
+        size,
+        pulley_x,
+        pulley_y,
+        pulley_r,
+        3.0,
+        [55, 55, 60, 255],
+    );
+    draw_disc_aa(
+        &mut buf,
+        size,
+        pulley_x,
+        pulley_y,
+        pulley_r * 0.18,
+        [120, 120, 125, 255],
+    );
+
+    // --- 2. Articulated metallic tonearm (pivot top-right -> needle mid-right) ---
+    let pivot_x = cx + art_size * 0.54;
+    let pivot_y = cy - art_size * 0.46;
+    let needle_x = cx + art_size * 0.25;
+    let needle_y = cy + art_size * 0.15;
+    let arm_angle = (needle_y - pivot_y).atan2(needle_x - pivot_x);
+    let dir = (arm_angle.cos(), arm_angle.sin());
+
+    // Counterweight extending behind the pivot
+    let back_len = art_size * 0.14;
+    let cw_x = pivot_x - dir.0 * back_len;
+    let cw_y = pivot_y - dir.1 * back_len;
+    draw_segment_aa(
+        &mut buf,
+        size,
+        (pivot_x, pivot_y),
+        (cw_x, cw_y),
+        11.0,
+        [150, 150, 150, 255],
+    );
+    draw_segment_aa(
+        &mut buf,
+        size,
+        (pivot_x, pivot_y),
+        (cw_x, cw_y),
+        3.5,
+        [220, 220, 220, 255],
+    );
+    let cw_r = (art_size * 0.05).max(12.0);
+    draw_disc_aa(&mut buf, size, cw_x, cw_y, cw_r, [20, 20, 22, 255]);
+    draw_ring_aa(&mut buf, size, cw_x, cw_y, cw_r, 3.0, [70, 70, 75, 255]);
+    draw_disc_aa(
+        &mut buf,
+        size,
+        cw_x - cw_r * 0.3,
+        cw_y - cw_r * 0.3,
+        (cw_r * 0.25).max(3.0),
+        [110, 110, 115, 255],
+    );
+
+    // Main brushed-metal arm rod
+    draw_segment_aa(
+        &mut buf,
+        size,
+        (pivot_x, pivot_y),
+        (needle_x, needle_y),
+        12.0,
+        [160, 160, 160, 255],
+    );
+    draw_segment_aa(
+        &mut buf,
+        size,
+        (pivot_x, pivot_y),
+        (needle_x, needle_y),
+        4.5,
+        [230, 230, 230, 255],
+    );
+
+    // 3-layer circular gimbal pivot base
+    draw_disc_aa(
+        &mut buf,
+        size,
+        pivot_x,
+        pivot_y,
+        art_size * 0.068,
+        [30, 30, 30, 255],
+    );
+    draw_disc_aa(
+        &mut buf,
+        size,
+        pivot_x,
+        pivot_y,
+        art_size * 0.043,
+        [100, 100, 100, 255],
+    );
+    draw_disc_aa(
+        &mut buf,
+        size,
+        pivot_x,
+        pivot_y,
+        art_size * 0.013,
+        [20, 20, 20, 255],
+    );
+
+    // Headshell cartridge & red stylus tip
+    let hh = art_size * 0.058;
+    let hw = art_size * 0.029;
+    draw_rotated_box_aa(
+        &mut buf,
+        size,
+        (needle_x, needle_y),
+        hh,
+        hw,
+        dir,
+        [25, 25, 25, 255],
+    );
+    draw_disc_aa(
+        &mut buf,
+        size,
+        needle_x + dir.0 * hh,
+        needle_y + dir.1 * hh,
+        (art_size * 0.009).max(3.0),
+        [220, 40, 40, 255],
+    );
+
+    buf
+}
