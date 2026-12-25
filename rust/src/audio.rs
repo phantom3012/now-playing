@@ -3,7 +3,7 @@
 //! Captures strictly at `48000 Hz`, 1ch mono, `S16_LE` (required by the Pi 3B's
 //! C-Media USB microphone at `plughw:1,0`), applies Python-matched
 //! `software_gain = 1.8`, computes normalized audio-reactive RMS (`0.0..=1.0`),
-//! and maintains an 8-second ring buffer. Both `YAMNet` (`ml.rs`) and Shazam
+//! and maintains an 12-second ring buffer. Both `YAMNet` (`ml.rs`) and Shazam
 //! (`shazam.rs`) share the single [`downsample_48k_to_16k`] helper.
 
 use std::collections::VecDeque;
@@ -21,8 +21,8 @@ pub const CAPTURE_RATE_HZ: u32 = 48_000;
 /// Exact software gain matched to Python's `NowPlayingRecognizer(software_gain=1.8)`.
 pub const SOFTWARE_GAIN: f32 = 1.8;
 /// Seconds retained in the continuous ring buffer.
-pub const RING_SECONDS: usize = 8;
-/// Maximum number of `i16` samples kept in the ring buffer (`8s * 48kHz`).
+pub const RING_SECONDS: usize = 12;
+/// Maximum number of `i16` samples kept in the ring buffer (`12s * 48kHz`).
 const MAX_RING_SAMPLES: usize = (CAPTURE_RATE_HZ as usize) * RING_SECONDS;
 /// Chunk size read per iteration (`0.05s` @ `48kHz` = 2400 samples = 4800 bytes).
 const CHUNK_SAMPLES: usize = 2_400;
@@ -146,6 +146,63 @@ pub fn normalized_rms(samples: &[i16]) -> f32 {
     ((rms - 0.004).max(0.0) * 30.0).clamp(0.0, 1.0)
 }
 
+/// Resamples `i16` PCM at any `sample_rate` to normalized `16000 Hz` `f32` (`-1.0..=1.0`).
+///
+/// Uses exact integer block-averaging when `sample_rate % 16000 == 0` (so `48000 Hz`
+/// takes the zero-overhead 3:1 path), and falls back to 1D linear interpolation for
+/// non-integer rates (e.g. `44100 Hz`), matching Python `music_detector.py:_resample`.
+#[allow(dead_code)]
+pub fn resample_to_16k(pcm: &[i16], sample_rate: u32) -> Vec<f32> {
+    const TARGET: u32 = 16_000;
+    if pcm.is_empty() {
+        return Vec::new();
+    }
+    if sample_rate == TARGET {
+        return pcm.iter().map(|&s| f32::from(s) / 32_768.0).collect();
+    }
+    if sample_rate == CAPTURE_RATE_HZ {
+        return downsample_48k_to_16k(pcm);
+    }
+    if sample_rate > TARGET && sample_rate.is_multiple_of(TARGET) {
+        let factor = (sample_rate / TARGET) as usize;
+        let out_len = pcm.len() / factor;
+        let mut out = Vec::with_capacity(out_len);
+        for chunk in pcm.chunks_exact(factor) {
+            let sum: f32 = chunk.iter().map(|&s| f32::from(s)).sum();
+            #[allow(clippy::cast_precision_loss)]
+            out.push(sum / (factor as f32 * 32_768.0));
+        }
+        return out;
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    let out_len =
+        ((pcm.len() as f64 * f64::from(TARGET)) / f64::from(sample_rate.max(1))).floor() as usize;
+    if out_len == 0 {
+        return Vec::new();
+    }
+    let last_src = pcm.len().saturating_sub(1);
+    #[allow(clippy::cast_precision_loss)]
+    let step = last_src as f64 / (out_len.saturating_sub(1).max(1) as f64);
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        #[allow(clippy::cast_precision_loss)]
+        let pos = i as f64 * step;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let lo = (pos.floor() as usize).min(last_src);
+        let hi = (lo + 1).min(last_src);
+        #[allow(clippy::cast_possible_truncation)]
+        let frac = (pos - pos.floor()) as f32;
+        let a = f32::from(pcm[lo]);
+        let b = f32::from(pcm[hi]);
+        out.push((a + (b - a) * frac) / 32_768.0);
+    }
+    out
+}
+
 /// Single 3:1 integer block-average downsample from `48000 Hz` `i16` PCM
 /// to normalized `16000 Hz` `f32` (`-1.0..=1.0`), shared by `YAMNet` and Shazam.
 pub fn downsample_48k_to_16k(pcm_48k: &[i16]) -> Vec<f32> {
@@ -228,7 +285,7 @@ fn capture_loop(
 
 #[cfg(test)]
 mod tests {
-    use super::{downsample_48k_to_16k, normalized_rms, parse_arecord_card_line};
+    use super::{downsample_48k_to_16k, normalized_rms, parse_arecord_card_line, resample_to_16k};
 
     #[test]
     fn parses_arecord_usb_line() {
@@ -248,5 +305,14 @@ mod tests {
     #[test]
     fn silence_gives_zero_rms() {
         assert!((normalized_rms(&[0_i16; 256]) - 0.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn resamples_44k_linear_fallback() {
+        let input: Vec<i16> = (0..441_i16).map(|i| i * 50).collect();
+        let out = resample_to_16k(&input, 44_100);
+        assert_eq!(out.len(), 160);
+        assert!(out[0].abs() < 0.001);
+        assert!(out[159] > 0.6);
     }
 }

@@ -31,7 +31,7 @@ use crate::assets::{
     self, GLOW_TEX_SIZE, GRADIENT_TEX_WIDTH, SHADOW_TEX_SIZE, SPINNER_TEX_SIZE, VINYL_TEX_SIZE,
     WIFI_TEX_HEIGHT, WIFI_TEX_WIDTH,
 };
-use crate::config::Config;
+use crate::config::{Config, DisplayMode};
 use crate::mosaic::MosaicState;
 use crate::protocol::{DisplayMessage, Rgb, ThemeColors};
 use crate::text::{RasterizedText, TextRenderer};
@@ -313,6 +313,7 @@ struct GpuState {
 /// Current animation & scene state passed into [`GpuState::draw_scene`].
 struct SceneParams<'a> {
     mode: ViewMode,
+    display_mode: DisplayMode,
     theme: &'a ThemeColors,
     osc: f32,
     smooth_rms: f32,
@@ -894,19 +895,21 @@ impl GpuState {
             ),
         );
 
-        let vinyl_half_h = sleeve_half_h * 0.90;
-        let vinyl_half_w = vinyl_half_h / self.aspect;
-        self.draw_quad(
-            self.vinyl_tex,
-            (
-                sleeve_x,
-                sleeve_y + sleeve_half_h * 0.46,
-                vinyl_half_w,
-                vinyl_half_h,
-            ),
-            p.vinyl_angle,
-            (1.0, 1.0, 1.0, 1.0),
-        );
+        if p.display_mode == DisplayMode::Vinyl {
+            let vinyl_half_h = sleeve_half_h * 0.90;
+            let vinyl_half_w = vinyl_half_h / self.aspect;
+            self.draw_quad(
+                self.vinyl_tex,
+                (
+                    sleeve_x,
+                    sleeve_y + sleeve_half_h * 0.46,
+                    vinyl_half_w,
+                    vinyl_half_h,
+                ),
+                p.vinyl_angle,
+                (1.0, 1.0, 1.0, 1.0),
+            );
+        }
 
         let shadow_half_h = sleeve_half_h * 1.18;
         let shadow_half_w = shadow_half_h / self.aspect;
@@ -1282,8 +1285,16 @@ impl SceneController {
                 cover_art_path,
                 theme: next_theme,
             } => {
-                self.record_album_theme(&next_theme);
-                self.theme = next_theme;
+                let resolved_theme = if next_theme == ThemeColors::default() {
+                    cover_art_path
+                        .as_deref()
+                        .and_then(|p| assets::dominant_theme_from_cover(Path::new(p)))
+                        .unwrap_or(next_theme)
+                } else {
+                    next_theme
+                };
+                self.record_album_theme(&resolved_theme);
+                self.theme = resolved_theme;
                 gpu.update_gradient(&self.theme);
                 gpu.update_cover(cover_art_path.as_deref());
                 if let Some(text_r) = tr {
@@ -1377,17 +1388,7 @@ pub fn run_gles2_loop(
             &ctrl.theme,
             &mut last_minute,
         );
-        if ctrl.retry_dirty {
-            if let Some(ref tr) = text_renderer {
-                let tex = if ctrl.retry_text.is_empty() {
-                    None
-                } else {
-                    tr.rasterize_line(&ctrl.retry_text, 28.0, [255, 255, 255])
-                };
-                GpuState::replace_tex_asset(&gpu.gl, &mut gpu.spinner_text_tex, tex);
-            }
-            ctrl.retry_dirty = false;
-        }
+        update_retry_spinner(&mut gpu, text_renderer.as_ref(), &mut ctrl);
 
         let alpha_step = if ctrl.target_rms > ctrl.smooth_rms {
             0.30
@@ -1403,6 +1404,7 @@ pub fn run_gles2_loop(
         let elapsed_s = start.elapsed().as_secs_f32();
         let scene = SceneParams {
             mode: ctrl.mode,
+            display_mode: config.display_mode,
             theme: &ctrl.theme,
             osc: (elapsed_s * 0.22).sin() * 0.22,
             smooth_rms: ctrl.smooth_rms,
@@ -1451,6 +1453,25 @@ fn poll_should_quit(events: &mut sdl2::EventPump) -> bool {
                 }
         )
     })
+}
+
+fn update_retry_spinner(
+    gpu: &mut GpuState,
+    text_renderer: Option<&TextRenderer>,
+    ctrl: &mut SceneController,
+) {
+    if !ctrl.retry_dirty {
+        return;
+    }
+    if let Some(tr) = text_renderer {
+        let tex = if ctrl.retry_text.is_empty() {
+            None
+        } else {
+            tr.rasterize_line(&ctrl.retry_text, 28.0, [255, 255, 255])
+        };
+        GpuState::replace_tex_asset(&gpu.gl, &mut gpu.spinner_text_tex, tex);
+    }
+    ctrl.retry_dirty = false;
 }
 
 fn refresh_clock_textures(

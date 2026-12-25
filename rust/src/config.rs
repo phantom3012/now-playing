@@ -2,8 +2,18 @@
 
 use std::path::{Path, PathBuf};
 
-/// Default Unix domain socket path for Phase 1 Python → Rust IPC.
+/// Default Unix domain socket path for Phase 1 Python -> Rust IPC.
 pub const DEFAULT_SOCKET_PATH: &str = "/tmp/nowplaying.sock";
+
+/// Visual layout mode matching Python `main.py --display`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DisplayMode {
+    /// Album sleeve with drop shadow and audio-reactive glow (default, matches Python).
+    #[default]
+    Standard,
+    /// Album sleeve with a spinning vinyl record emerging from behind it.
+    Vinyl,
+}
 
 /// Runtime configuration derived from the repository layout.
 #[derive(Debug, Clone)]
@@ -16,6 +26,8 @@ pub struct Config {
     pub resources_dir: PathBuf,
     /// Target frame rate for the display loop.
     pub target_fps: u32,
+    /// Selected display layout (`standard` or `vinyl`).
+    pub display_mode: DisplayMode,
 }
 
 impl Config {
@@ -27,6 +39,7 @@ impl Config {
             album_cache_dir: root.join("album_cache"),
             resources_dir: root.join("resources"),
             target_fps: 60,
+            display_mode: DisplayMode::Standard,
         }
     }
 }

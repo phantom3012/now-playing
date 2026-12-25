@@ -326,3 +326,101 @@ pub fn load_album_png(path: &Path, target_size: u32, rounded: bool) -> Result<Ve
     }
     Ok(pixels)
 }
+
+/// Computes a harmonious 5-color [`ThemeColors`] swatch from an album cover
+/// image when Shazam omits `joecolor`.
+pub fn dominant_theme_from_cover(path: &Path) -> Option<ThemeColors> {
+    let reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let img = reader.decode().ok()?;
+    let small = img.resize_exact(32, 32, FilterType::Triangle).to_rgb8();
+
+    let (mut sum_r, mut sum_g, mut sum_b, mut count) = (0_u64, 0_u64, 0_u64, 0_u64);
+    let mut best_sat = -1.0_f32;
+    let mut accent: Rgb = [140, 170, 220];
+
+    for px in small.pixels() {
+        let [r, g, b] = px.0;
+        sum_r += u64::from(r);
+        sum_g += u64::from(g);
+        sum_b += u64::from(b);
+        count += 1;
+
+        let rf = f32::from(r) / 255.0;
+        let gf = f32::from(g) / 255.0;
+        let bf = f32::from(b) / 255.0;
+        let max_c = rf.max(gf).max(bf);
+        let min_c = rf.min(gf).min(bf);
+        let sat = if max_c > 0.08 && max_c < 0.96 {
+            (max_c - min_c) / max_c
+        } else {
+            0.0
+        };
+        if sat > best_sat {
+            best_sat = sat;
+            accent = [r, g, b];
+        }
+    }
+
+    if count == 0 {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let avg: Rgb = [
+        (sum_r / count) as u8,
+        (sum_g / count) as u8,
+        (sum_b / count) as u8,
+    ];
+
+    let scale = |c: Rgb, f: f32| -> Rgb {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        [
+            (f32::from(c[0]) * f).clamp(0.0, 255.0) as u8,
+            (f32::from(c[1]) * f).clamp(0.0, 255.0) as u8,
+            (f32::from(c[2]) * f).clamp(0.0, 255.0) as u8,
+        ]
+    };
+    let lift = |c: Rgb, amt: f32| -> Rgb {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        [
+            (f32::from(c[0]) + (255.0 - f32::from(c[0])) * amt).clamp(0.0, 255.0) as u8,
+            (f32::from(c[1]) + (255.0 - f32::from(c[1])) * amt).clamp(0.0, 255.0) as u8,
+            (f32::from(c[2]) + (255.0 - f32::from(c[2])) * amt).clamp(0.0, 255.0) as u8,
+        ]
+    };
+
+    let bg = scale(avg, 0.28);
+    let primary = if best_sat > 0.20 {
+        accent
+    } else {
+        lift(avg, 0.25)
+    };
+    let secondary = lift(avg, 0.35);
+    let tertiary = scale(primary, 0.45);
+    let quaternary = lift(secondary, 0.65);
+
+    Some(ThemeColors {
+        bg,
+        primary,
+        secondary,
+        tertiary,
+        quaternary,
+    })
+}
+
+/// Computes an 8x8 perceptual average hash (`aHash`) for near-duplicate cover detection.
+pub fn perceptual_hash_8x8(bytes: &[u8]) -> Option<u64> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let gray = img.resize_exact(8, 8, FilterType::Triangle).to_luma8();
+    let sum: u64 = gray.pixels().map(|p| u64::from(p.0[0])).sum();
+    let mean = sum / 64;
+    let mut hash = 0_u64;
+    for (i, p) in gray.pixels().enumerate() {
+        if u64::from(p.0[0]) >= mean {
+            hash |= 1_u64 << i;
+        }
+    }
+    Some(hash)
+}

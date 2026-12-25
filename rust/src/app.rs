@@ -26,7 +26,7 @@ use crate::shazam;
 
 const MAX_RETRIES: u32 = 3;
 const RETRY_FRESH_AUDIO_S: f32 = 4.0;
-const ML_SAMPLE_S: f32 = 3.0;
+const ML_SAMPLE_S: f32 = 4.0;
 const NOW_PLAYING_BRIDGE_S: u64 = 2;
 const ACTIVE_HOLD_S: u64 = 10;
 const LOOP_COOLDOWN_S: u64 = 3;
@@ -126,9 +126,14 @@ fn recognition_loop(
 
             if detector.is_music_playing(&verify_16k) {
                 info!("Music confirmed! Double-dipping verification audio for Shazam try 0...");
-                if let Some(track) =
-                    recognize_with_retries(audio, tx, first_song_found, Some(&verify_16k), shutdown)
-                {
+                if let Some(track) = recognize_with_retries(
+                    repo_root,
+                    audio,
+                    tx,
+                    first_song_found,
+                    Some(&verify_16k),
+                    shutdown,
+                ) {
                     if !first_song_found {
                         send_status(tx, "Now Playing", true);
                         #[allow(clippy::cast_precision_loss)]
@@ -195,7 +200,31 @@ fn recognition_loop(
     }
 }
 
+fn clear_refreshing(tx: &Sender<DisplayMessage>) {
+    let _ = tx.send(DisplayMessage::Refreshing {
+        active: false,
+        retry_text: String::new(),
+    });
+}
+
+fn push_retry_status(
+    tx: &Sender<DisplayMessage>,
+    showing_track: bool,
+    retry_count: u32,
+    msg: &str,
+) {
+    if showing_track {
+        let _ = tx.send(DisplayMessage::Refreshing {
+            active: true,
+            retry_text: retry_count.to_string(),
+        });
+    } else {
+        send_status(tx, msg, false);
+    }
+}
+
 fn recognize_with_retries(
+    repo_root: &Path,
     audio: &AudioEngine,
     tx: &Sender<DisplayMessage>,
     showing_track: bool,
@@ -215,6 +244,7 @@ fn recognize_with_retries(
             }
         } else {
             if sleep_interruptible(RETRY_FRESH_AUDIO_S, shutdown) {
+                clear_refreshing(tx);
                 return None;
             }
             let pcm_48k = audio.latest_samples(8.0);
@@ -222,64 +252,83 @@ fn recognize_with_retries(
             audio::f32_to_i16(&audio_16k)
         };
 
+        if samples_i16.is_empty() {
+            write_error_json(repo_root, "Mic Error");
+            if retry_count >= MAX_RETRIES {
+                if !showing_track {
+                    send_status(
+                        tx,
+                        &format!("Microphone Error. Stopping after {MAX_RETRIES} retries."),
+                        false,
+                    );
+                }
+                clear_refreshing(tx);
+                return None;
+            }
+            retry_count += 1;
+            let msg = format!("Microphone Error. Retrying... ({retry_count}/{MAX_RETRIES})");
+            push_retry_status(tx, showing_track, retry_count, &msg);
+            if sleep_interruptible(1.0, shutdown) {
+                clear_refreshing(tx);
+                return None;
+            }
+            continue;
+        }
+
         match shazam::recognize_samples(&samples_i16) {
             Ok(Some(track)) => {
-                let _ = tx.send(DisplayMessage::Refreshing {
-                    active: false,
-                    retry_text: String::new(),
-                });
+                clear_refreshing(tx);
                 return Some(track);
             }
             Ok(None) => {
+                write_error_json(repo_root, "Not Recognized");
                 if retry_count >= MAX_RETRIES {
-                    let msg = format!("Nothing recognized after {MAX_RETRIES} retries.");
                     if !showing_track {
-                        send_status(tx, &msg, false);
+                        send_status(
+                            tx,
+                            &format!("Nothing recognized after {MAX_RETRIES} retries."),
+                            false,
+                        );
                     }
+                    clear_refreshing(tx);
                     return None;
                 }
                 retry_count += 1;
                 let msg = format!("Nothing recognized, retrying... ({retry_count}/{MAX_RETRIES})");
-                if showing_track {
-                    let _ = tx.send(DisplayMessage::Refreshing {
-                        active: true,
-                        retry_text: retry_count.to_string(),
-                    });
-                } else {
-                    send_status(tx, &msg, false);
-                }
+                push_retry_status(tx, showing_track, retry_count, &msg);
             }
             Err(err) => {
                 let err_str = err.to_string();
                 warn!(error = %err_str, "Shazam recognition error");
+                write_error_json(repo_root, &err_str);
                 let sub = if shazam::is_network_error(&err_str) {
                     "\nNo internet connection"
                 } else {
                     ""
                 };
                 if retry_count >= MAX_RETRIES {
-                    let msg = format!("Error! Stopping after {MAX_RETRIES} retries.{sub}");
                     if !showing_track {
-                        send_status(tx, &msg, false);
+                        send_status(
+                            tx,
+                            &format!("Error! Stopping after {MAX_RETRIES} retries.{sub}"),
+                            false,
+                        );
                     }
+                    clear_refreshing(tx);
                     return None;
                 }
                 retry_count += 1;
                 let msg = format!("Error! Retrying... ({retry_count}/{MAX_RETRIES}){sub}");
-                if !showing_track {
-                    send_status(tx, &msg, false);
-                }
+                push_retry_status(tx, showing_track, retry_count, &msg);
                 if sleep_interruptible(1.0, shutdown) {
+                    clear_refreshing(tx);
                     return None;
                 }
             }
         }
     }
 
-    let _ = tx.send(DisplayMessage::Refreshing {
-        active: false,
-        retry_text: String::new(),
-    });
+    clear_refreshing(tx);
     None
 }
 
@@ -334,6 +383,17 @@ fn write_now_playing_json(repo_root: &Path, track: &shazam::RecognizedTrack) {
         "album": track.album,
         "release_year": track.release_year,
         "image_url": track.image_url,
+    });
+    let _ = std::fs::write(
+        repo_root.join("now_playing.json"),
+        serde_json::to_string_pretty(&dump).unwrap_or_default(),
+    );
+}
+
+fn write_error_json(repo_root: &Path, error: &str) {
+    let dump = serde_json::json!({
+        "is_recognized": false,
+        "error": error,
     });
     let _ = std::fs::write(
         repo_root.join("now_playing.json"),

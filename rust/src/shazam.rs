@@ -277,6 +277,8 @@ pub fn cache_cover_art(
     let mut hasher = DefaultHasher::new();
     bytes.hash(&mut hasher);
     let target_hash = hasher.finish();
+    #[cfg(feature = "kmsdrm")]
+    let target_visual_sig = crate::assets::perceptual_hash_8x8(&bytes);
 
     if let Ok(entries) = fs::read_dir(cache_dir) {
         for entry in entries.flatten() {
@@ -286,6 +288,15 @@ pub fn cache_cover_art(
                 existing_bytes.hash(&mut h);
                 if h.finish() == target_hash {
                     return Ok(Some(p));
+                }
+                #[cfg(feature = "kmsdrm")]
+                if let (Some(th), Some(eh)) = (
+                    target_visual_sig,
+                    crate::assets::perceptual_hash_8x8(&existing_bytes),
+                ) {
+                    if (th ^ eh).count_ones() <= 4 {
+                        return Ok(Some(p));
+                    }
                 }
             }
         }
