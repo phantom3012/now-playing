@@ -156,7 +156,7 @@ class MusicDetector:
             top_class_index, top_score = self._run_inference(audio_data)
 
             # 3. Match top index against loaded music categories
-            if top_class_index in self.music_classes and top_score > 0.15:
+            if top_class_index in self.music_classes and top_score > 0.30:
                 category_name = getattr(self, 'class_names', {}).get(top_class_index, "Unknown")
                 logger.success(f"ML Match Detected! Category: {category_name} ({top_class_index}) (Confidence: {top_score:.2f})")
                 return True

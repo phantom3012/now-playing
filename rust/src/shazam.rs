@@ -22,8 +22,15 @@ use serde_json::{json, Value};
 use crate::protocol::{Rgb, ThemeColors};
 
 const SHAZAM_FFT_SIZE: usize = 2048;
+const SHAZAM_FFT_BINS: usize = 1025;
 const SHAZAM_HOP_SIZE: usize = 128;
-const SHAZAM_MAGIC: u32 = 0xCAFE_2580;
+const RING_BUF_FFTS: usize = 256;
+const SHAZAM_MAGIC_1: u32 = 0xCAFE_2580;
+const SHAZAM_MAGIC_2: u32 = 0x9411_9C00;
+const SHAZAM_FIXED_VAL: u32 = (15 << 19) + 0x4_0000;
+const SAMPLE_RATE_16K_ID: u32 = 3;
+const OUTER_TLV_TAG: u32 = 0x4000_0000;
+const BAND_TLV_BASE: u32 = 0x6003_0040;
 
 /// Parsed track metadata matching Python's `audio_utils.parse_shazam_metadata`.
 #[derive(Debug, Clone)]
@@ -124,8 +131,147 @@ pub fn parse_shazam_response(body: &Value) -> Option<RecognizedTrack> {
     })
 }
 
-/// Generates a Hanning-windowed FFT peak signature URI compatible with Shazam's
-/// `data:audio/vnd.shazam.sig;base64,...` discovery v5 payload format.
+struct FreqPeak {
+    fft_pass_number: u32,
+    peak_magnitude: u16,
+    corrected_peak_freq_bin: u16,
+}
+
+fn band_for_bin(bin_hz: f32) -> Option<usize> {
+    if (250.0..520.0).contains(&bin_hz) {
+        Some(0)
+    } else if (520.0..1450.0).contains(&bin_hz) {
+        Some(1)
+    } else if (1450.0..3500.0).contains(&bin_hz) {
+        Some(2)
+    } else if (3500.0..5500.0).contains(&bin_hz) {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+fn spread_last_fft(spread_buf: &mut [Vec<f32>], spread_pos: usize, raw_mag: &[f32]) {
+    let cur = spread_pos % RING_BUF_FFTS;
+    let frame = &mut spread_buf[cur];
+    frame.copy_from_slice(raw_mag);
+
+    // Frequency-axis max filter over +0..+2 bins.
+    for bin in 0..SHAZAM_FFT_BINS.saturating_sub(2) {
+        frame[bin] = frame[bin].max(frame[bin + 1]).max(frame[bin + 2]);
+    }
+
+    // Time-axis spread back into passes -1, -3, -6.
+    for offset in [1_usize, 3, 6] {
+        let target = (spread_pos + RING_BUF_FFTS - offset) % RING_BUF_FFTS;
+        for bin in 0..SHAZAM_FFT_BINS {
+            let v = spread_buf[cur][bin];
+            if v > spread_buf[target][bin] {
+                spread_buf[target][bin] = v;
+            }
+        }
+    }
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn recognize_peaks_at(
+    fft_buf: &[Vec<f32>],
+    spread_buf: &[Vec<f32>],
+    fft_pass: usize,
+    bands: &mut [Vec<FreqPeak>; 4],
+) {
+    let f46 = (fft_pass + RING_BUF_FFTS - 46) % RING_BUF_FFTS;
+    let s49 = (fft_pass + RING_BUF_FFTS - 49) % RING_BUF_FFTS;
+    let other_offsets: [usize; 14] = [
+        53, 45, 165, 172, 179, 186, 193, 200, 214, 221, 228, 235, 242, 249,
+    ];
+    let neighbor_bins: [isize; 8] = [-10, -7, -4, -3, 1, 2, 5, 8];
+
+    for bin in 10..(SHAZAM_FFT_BINS - 10) {
+        let mag = fft_buf[f46][bin];
+        if mag < (1.0 / 64.0) {
+            continue;
+        }
+        if mag < spread_buf[s49][bin] {
+            continue;
+        }
+
+        let mut is_max = true;
+        for &nb in &neighbor_bins {
+            let idx = bin.wrapping_add_signed(nb);
+            if idx < SHAZAM_FFT_BINS && mag < spread_buf[s49][idx] {
+                is_max = false;
+                break;
+            }
+        }
+        if !is_max {
+            continue;
+        }
+
+        for &off in &other_offsets {
+            let row = (fft_pass + RING_BUF_FFTS - off) % RING_BUF_FFTS;
+            if mag < spread_buf[row][bin] {
+                is_max = false;
+                break;
+            }
+        }
+        if !is_max {
+            continue;
+        }
+
+        let hz = (bin as f32 * 16_000.0) / SHAZAM_FFT_SIZE as f32;
+        let Some(band_idx) = band_for_bin(hz) else {
+            continue;
+        };
+
+        let log_mag = mag.max(1.0 / 64.0).ln().mul_add(1477.3, 6144.0);
+        let mag_before = fft_buf[f46][bin - 1]
+            .max(1.0 / 64.0)
+            .ln()
+            .mul_add(1477.3, 6144.0);
+        let mag_after = fft_buf[f46][bin + 1]
+            .max(1.0 / 64.0)
+            .ln()
+            .mul_add(1477.3, 6144.0);
+        let denom = (2.0 * log_mag - mag_before - mag_after).max(1.0e-6);
+        let variation = (mag_after - mag_before) * 0.5 / denom;
+        let corrected_bin =
+            ((bin as f32 * 64.0) + variation * 64.0).clamp(0.0, f32::from(u16::MAX)) as u16;
+        let peak_mag = log_mag.clamp(0.0, f32::from(u16::MAX)) as u16;
+
+        bands[band_idx].push(FreqPeak {
+            fft_pass_number: u32::try_from(fft_pass.saturating_sub(46)).unwrap_or(0),
+            peak_magnitude: peak_mag,
+            corrected_peak_freq_bin: corrected_bin,
+        });
+    }
+}
+
+fn encode_band_peaks(peaks: &[FreqPeak]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(peaks.len() * 5);
+    let mut last_pass: u32 = 0;
+    for p in peaks {
+        let delta = p.fft_pass_number.saturating_sub(last_pass);
+        if delta >= 255 {
+            out.push(0xFF);
+            out.extend_from_slice(&p.fft_pass_number.to_le_bytes());
+        } else {
+            out.push(u8::try_from(delta).unwrap_or(0));
+        }
+        out.extend_from_slice(&p.peak_magnitude.to_le_bytes());
+        out.extend_from_slice(&p.corrected_peak_freq_bin.to_le_bytes());
+        last_pass = p.fft_pass_number;
+    }
+    out
+}
+
+/// Generates a `SongRec`/`shazamio_core`-compatible Shazam signature URI
+/// (`data:audio/vnd.shazam.sig;base64,...`) using a 2048-point Hanning FFT,
+/// time/frequency peak spreading, and `0x6003_0040` TLV band packing.
 pub fn build_signature_uri(samples_16k: &[i16]) -> String {
     let mut planner = FftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(SHAZAM_FFT_SIZE);
@@ -138,56 +284,69 @@ pub fn build_signature_uri(samples_16k: &[i16]) -> String {
         })
         .collect();
 
-    // Frequency band bins at 16 kHz / 2048 FFT (~7.8125 Hz/bin).
-    let bands: [(usize, usize); 4] = [(32, 66), (66, 186), (186, 448), (448, 704)];
-    let mut peaks_payload = Vec::new();
-    let mut buf = vec![Complex::new(0.0_f32, 0.0_f32); SHAZAM_FFT_SIZE];
+    let mut complex_buf = vec![Complex::new(0.0_f32, 0.0_f32); SHAZAM_FFT_SIZE];
+    let mut mag_buf = vec![0.0_f32; SHAZAM_FFT_BINS];
+    let mut fft_ring = vec![vec![0.0_f32; SHAZAM_FFT_BINS]; RING_BUF_FFTS];
+    let mut spread_ring = vec![vec![0.0_f32; SHAZAM_FFT_BINS]; RING_BUF_FFTS];
+    let mut bands: [Vec<FreqPeak>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
 
-    let num_frames = samples_16k.len().saturating_sub(SHAZAM_FFT_SIZE) / SHAZAM_HOP_SIZE;
-
-    for frame_idx in (0..num_frames).step_by(4) {
-        let start = frame_idx * SHAZAM_HOP_SIZE;
-        for (i, slot) in buf.iter_mut().enumerate() {
+    let num_passes = samples_16k.len().saturating_sub(SHAZAM_FFT_SIZE) / SHAZAM_HOP_SIZE;
+    for pass in 0..num_passes {
+        let start = pass * SHAZAM_HOP_SIZE;
+        for (i, slot) in complex_buf.iter_mut().enumerate() {
             *slot = Complex::new(f32::from(samples_16k[start + i]) * hann[i], 0.0);
         }
-        fft.process(&mut buf);
+        fft.process(&mut complex_buf);
 
-        for (band_id, &(lo, hi)) in bands.iter().enumerate() {
-            let mut best_bin = lo;
-            let mut best_mag = 0.0_f32;
-            for (bin, c) in buf.iter().enumerate().take(hi).skip(lo) {
-                let mag = c.norm_sqr();
-                if mag > best_mag {
-                    best_mag = mag;
-                    best_bin = bin;
-                }
-            }
-            if best_mag > 1.0e8 {
-                let pass = u8::try_from(band_id).unwrap_or(0);
-                let frame_u16 = u16::try_from(frame_idx.min(usize::from(u16::MAX))).unwrap_or(0);
-                let bin_u16 = u16::try_from(best_bin.min(usize::from(u16::MAX))).unwrap_or(0);
-                peaks_payload.push(pass);
-                peaks_payload.extend_from_slice(&frame_u16.to_le_bytes());
-                peaks_payload.extend_from_slice(&bin_u16.to_le_bytes());
-            }
+        let scale = 1.0 / 131_072.0_f32;
+        for (bin, dst) in mag_buf.iter_mut().enumerate() {
+            let c = complex_buf[bin];
+            *dst = (c.re.mul_add(c.re, c.im * c.im) * scale).max(1.0e-10);
+        }
+
+        let ring_idx = pass % RING_BUF_FFTS;
+        fft_ring[ring_idx].copy_from_slice(&mag_buf);
+        spread_last_fft(&mut spread_ring, pass, &mag_buf);
+        if pass >= 46 {
+            recognize_peaks_at(&fft_ring, &spread_ring, pass, &mut bands);
         }
     }
 
-    let sample_rate_id: u32 = 3; // 16000 Hz
-    let num_samples_u32 = u32::try_from(samples_16k.len()).unwrap_or(u32::MAX);
-    let body_len = u32::try_from(peaks_payload.len()).unwrap_or(0);
+    // Serialize inner per-band TLV blocks (`0x6003_0040 + band_id`).
+    let mut inner_tlvs = Vec::new();
+    for (band_id, peaks) in bands.iter().enumerate() {
+        if peaks.is_empty() {
+            continue;
+        }
+        let body = encode_band_peaks(peaks);
+        let tag = BAND_TLV_BASE + u32::try_from(band_id).unwrap_or(0);
+        let len_u32 = u32::try_from(body.len()).unwrap_or(0);
+        inner_tlvs.extend_from_slice(&tag.to_le_bytes());
+        inner_tlvs.extend_from_slice(&len_u32.to_le_bytes());
+        inner_tlvs.extend_from_slice(&body);
+        let pad = (4 - (body.len() % 4)) % 4;
+        inner_tlvs.resize(inner_tlvs.len() + pad, 0);
+    }
 
-    let mut sig = Vec::with_capacity(48 + peaks_payload.len());
-    sig.extend_from_slice(&SHAZAM_MAGIC.to_le_bytes());
-    sig.extend_from_slice(&0_u32.to_le_bytes()); // CRC32 placeholder
-    sig.extend_from_slice(&body_len.to_le_bytes());
-    sig.extend_from_slice(&0x9411_9C00_u32.to_le_bytes());
-    sig.extend_from_slice(&[0_u8; 16]);
-    sig.extend_from_slice(&(sample_rate_id << 27).to_le_bytes());
-    sig.extend_from_slice(&0_u32.to_le_bytes());
-    sig.extend_from_slice(&num_samples_u32.to_le_bytes());
-    sig.extend_from_slice(&0x007C_0000_u32.to_le_bytes());
-    sig.extend_from_slice(&peaks_payload);
+    // Outer container TLV (`0x4000_0000`) + 48-byte RawSignatureHeader.
+    let size_minus_header = u32::try_from(inner_tlvs.len() + 8).unwrap_or(0);
+    let num_samples_field = u32::try_from(samples_16k.len())
+        .unwrap_or(u32::MAX)
+        .saturating_add(3840);
+
+    let mut sig = Vec::with_capacity(56 + inner_tlvs.len());
+    sig.extend_from_slice(&SHAZAM_MAGIC_1.to_le_bytes()); // 0..4
+    sig.extend_from_slice(&0_u32.to_le_bytes()); // 4..8 CRC32 placeholder
+    sig.extend_from_slice(&size_minus_header.to_le_bytes()); // 8..12
+    sig.extend_from_slice(&SHAZAM_MAGIC_2.to_le_bytes()); // 12..16
+    sig.extend_from_slice(&[0_u8; 12]); // 16..28
+    sig.extend_from_slice(&(SAMPLE_RATE_16K_ID << 27).to_le_bytes()); // 28..32
+    sig.extend_from_slice(&[0_u8; 8]); // 32..40
+    sig.extend_from_slice(&num_samples_field.to_le_bytes()); // 40..44
+    sig.extend_from_slice(&SHAZAM_FIXED_VAL.to_le_bytes()); // 44..48
+    sig.extend_from_slice(&OUTER_TLV_TAG.to_le_bytes()); // 48..52
+    sig.extend_from_slice(&size_minus_header.to_le_bytes()); // 52..56
+    sig.extend_from_slice(&inner_tlvs);
 
     let mut crc = Crc32::new();
     crc.update(&sig[8..]);
@@ -409,9 +568,51 @@ mod tests {
 
     #[test]
     fn signature_uri_has_expected_prefix() {
-        let silence = vec![0_i16; 16_000];
-        let uri = build_signature_uri(&silence);
-        assert!(uri.starts_with("data:audio/vnd.shazam.sig;base64,"));
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine;
+        let samples: Vec<i16> = (0..64_000_usize)
+            .map(|i| {
+                #[allow(clippy::cast_precision_loss)]
+                let t = i as f32 / 16_000.0;
+                #[allow(clippy::cast_possible_truncation)]
+                let v = ((t * 440.0 * std::f32::consts::TAU).sin()
+                    + (t * 2000.0 * std::f32::consts::TAU).sin())
+                    * 10_000.0;
+                #[allow(clippy::cast_possible_truncation)]
+                let sample = v as i16;
+                sample
+            })
+            .collect();
+        let uri = build_signature_uri(&samples);
+        let b64 = uri
+            .strip_prefix("data:audio/vnd.shazam.sig;base64,")
+            .expect("missing prefix");
+        let raw = B64.decode(b64).expect("invalid base64");
+        assert!(raw.len() >= 56);
+        assert_eq!(
+            u32::from_le_bytes(raw[0..4].try_into().unwrap()),
+            0xCAFE_2580
+        );
+        assert_eq!(
+            u32::from_le_bytes(raw[12..16].try_into().unwrap()),
+            0x9411_9C00
+        );
+        assert_eq!(
+            u32::from_le_bytes(raw[28..32].try_into().unwrap()),
+            0x1800_0000
+        );
+        assert_eq!(
+            u32::from_le_bytes(raw[40..44].try_into().unwrap()),
+            64_000 + 3_840
+        );
+        assert_eq!(
+            u32::from_le_bytes(raw[44..48].try_into().unwrap()),
+            0x007C_0000
+        );
+        assert_eq!(
+            u32::from_le_bytes(raw[48..52].try_into().unwrap()),
+            0x4000_0000
+        );
     }
 
     #[test]
