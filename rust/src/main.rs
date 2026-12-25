@@ -33,7 +33,7 @@ use signal_hook::consts::SIGTERM;
 use signal_hook::flag;
 use tracing::info;
 
-use crate::config::Config;
+use crate::config::{Config, DisplayMode};
 use crate::protocol::DisplayMessage;
 use crate::wifi::WifiStatus;
 
@@ -45,14 +45,16 @@ fn main() -> Result<()> {
         )
         .init();
 
-    let standalone = std::env::args().any(|arg| arg == "--standalone");
+    let (standalone, display_mode) = parse_cli_args();
     let repo_root = std::env::current_dir()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from("."));
-    let config = Config::from_repo_root(repo_root.clone());
+    let mut config = Config::from_repo_root(repo_root.clone());
+    config.display_mode = display_mode;
     info!(
         mode = if standalone { "standalone" } else { "ipc" },
+        display = ?config.display_mode,
         socket = %config.socket_path.display(),
         cache = %config.album_cache_dir.display(),
         resources = %config.resources_dir.display(),
@@ -96,4 +98,30 @@ fn main() -> Result<()> {
 
     info!("SIGTERM received; shutting down cleanly");
     Ok(())
+}
+
+fn parse_cli_args() -> (bool, DisplayMode) {
+    let mut standalone = false;
+    let mut display_mode = DisplayMode::Standard;
+    let mut iter = std::env::args().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--standalone" {
+            standalone = true;
+        } else if arg == "--display" {
+            if let Some(val) = iter.next() {
+                if val.eq_ignore_ascii_case("vinyl") {
+                    display_mode = DisplayMode::Vinyl;
+                } else {
+                    display_mode = DisplayMode::Standard;
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--display=") {
+            if val.eq_ignore_ascii_case("vinyl") {
+                display_mode = DisplayMode::Vinyl;
+            } else {
+                display_mode = DisplayMode::Standard;
+            }
+        }
+    }
+    (standalone, display_mode)
 }
