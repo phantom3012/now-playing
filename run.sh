@@ -1,10 +1,6 @@
 #!/bin/bash
+set -euo pipefail
 
-# Navigate to the folder
 cd /home/tadinada/now-playing
-
-# Activate the virtual environment
 source .venv/bin/activate
-
-# Execute the python script using 'exec' (CRITICAL)
-exec python main.py
+exec python python/main.py "$@"

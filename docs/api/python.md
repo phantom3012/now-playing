@@ -2,10 +2,10 @@
 
 Lightweight API documentation generated automatically from Python module, class, and function docstrings using Python's built-in `ast` module (no Sphinx required).
 
-## `audio/__init__.py`
+## `python/audio/__init__.py`
 
 
-## `audio/audio_engine.py`
+## `python/audio/audio_engine.py`
 
 ### class `NowPlayingRecognizer`
 
@@ -19,7 +19,7 @@ Lightweight API documentation generated automatically from Python module, class,
 - `def close(self)` — Cleanly shuts down the persistent audio stream.
 
 
-## `audio/audio_utils.py`
+## `python/audio/audio_utils.py`
 
 - `def silence_alsa_errors()` — Globally silences all C-level ALSA/PortAudio warning logs (underruns, JACK server errors, etc.).
 - `def force_utf8_console()` — Forces the console to use UTF-8 and silences underlying ALSA errors.
@@ -27,7 +27,7 @@ Lightweight API documentation generated automatically from Python module, class,
 - `def dump_metadata_json(song_dict, filepath)` — Saves the JSON output for caching or external debugging.
 - `def save_debug_wav(raw_audio, rate, filepath)` — Saves raw PCM bytes as a standard WAV file for mic debugging.
 
-## `audio/music_detector.py`
+## `python/audio/music_detector.py`
 
 ### class `MusicDetector`
 
@@ -39,21 +39,21 @@ Lightweight API documentation generated automatically from Python module, class,
 - `def is_music_playing(self, raw_audio_bytes, sample_rate)` — Runs feed-forward inference on 1D PCM float32 arrays to spot target frequencies.
 
 
-## `common/__init__.py`
+## `python/common/__init__.py`
 
 
-## `common/logger_utils.py`
+## `python/common/logger_utils.py`
 
 - `def success(self, message)` — Custom log level method injected into the native Logger class.
 - `def get_logger(name)` — Helper function to fetch a named native logger instance.
 
-## `common/paths.py`
+## `python/common/paths.py`
 
 
-## `display/__init__.py`
+## `python/display/__init__.py`
 
 
-## `display/album_sleeve.py`
+## `python/display/album_sleeve.py`
 
 ### class `AlbumSleeveDisplay`
 > Default engine: the album art is shown as a flat sleeve with a spinning
@@ -64,7 +64,7 @@ Lightweight API documentation generated automatically from Python module, class,
 - `def _draw_artwork(self, art_x, art_y, art_size)` — Draws the peeking spinning record behind the flat album-art sleeve.
 
 
-## `display/display_base.py`
+## `python/display/display_base.py`
 
 ### class `BaseNowPlayingDisplay`
 > Shared foundation for the Now Playing display engines.
@@ -92,7 +92,7 @@ Lightweight API documentation generated automatically from Python module, class,
 - `def draw_frame(self)` — Renders the UI elements based on current state, applying the fade
 
 
-## `display/display_utils.py`
+## `python/display/display_utils.py`
 
 - `def get_surface_signature(surface)` — Generates a fast, robust visual signature of a Pygame surface.
 - `def download_image(url)` — Downloads an image from a URL and returns raw bytes.
@@ -113,7 +113,7 @@ Lightweight API documentation generated automatically from Python module, class,
 - `def cache_album_art(cache_key, surface, base_dir)` — Saves the current album art to a rolling cache directory for the collage screensaver.
 - `def create_refresh_spinner(angle, radius, text, font, color)` — Generates a subtle rotating spinner surface using cached static ring/text and a reusable work buffer.
 
-## `display/rust_ipc_client.py`
+## `python/display/rust_ipc_client.py`
 
 Phase 1 IPC display client that forwards state to the Rust GLES2 daemon.
 
@@ -137,7 +137,7 @@ YAMNet detection, and Shazam recognition while Rust renders at native 2K/60.
 - `def close(self)` — Closes the underlying Unix domain socket if open.
 
 
-## `display/screensaver.py`
+## `python/display/screensaver.py`
 
 ### class `ActiveAlbum`
 > State machine for a single animating album cover on the collage.
@@ -162,7 +162,7 @@ YAMNet detection, and Shazam recognition while Rust renders at native 2K/60.
 - `def render(self, surface)` — Main tick function called by the display engine.
 
 
-## `display/spinning_vinyl.py`
+## `python/display/spinning_vinyl.py`
 
 ### class `SpinningVinylDisplay`
 > Alternate engine: the album art becomes a large spinning picture-disc
@@ -175,7 +175,7 @@ YAMNet detection, and Shazam recognition while Rust renders at native 2K/60.
 - `def _draw_artwork(self, art_x, art_y, art_size)` — Draws the spinning picture-disc record with belt drive and tonearm.
 
 
-## `display/text_scroller.py`
+## `python/display/text_scroller.py`
 
 ### class `SyncedScrollGroup`
 
@@ -185,7 +185,7 @@ YAMNet detection, and Shazam recognition while Rust renders at native 2K/60.
 - `def draw(self, screen, x)` — Advances the state machine framework and draws the elements.
 
 
-## `main.py`
+## `python/main.py`
 
 - `def load_display_engine(choice)` — Imports and returns the NowPlayingDisplay class for the chosen engine.
 - `def parse_args()` — Parses command-line arguments.

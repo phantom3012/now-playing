@@ -73,9 +73,9 @@ cd ~/now-playing
 sudo apt update && sudo apt install -y python3-venv python3-pygame alsa-utils
 cd ~/now-playing
 python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r python/requirements.txt
 ./run.sh                    # standard sleeve layout
-python main.py --display vinyl
+python python/main.py --display vinyl
 ```
 
 ### Run on Boot (`systemd`)

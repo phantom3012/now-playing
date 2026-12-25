@@ -20,4 +20,4 @@ for _ in $(seq 1 30); do
 done
 
 source .venv/bin/activate
-python main.py --display rust
+python python/main.py --display rust

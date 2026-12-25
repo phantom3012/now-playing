@@ -51,18 +51,18 @@ TFLite is explicitly capped to **`num_threads = 2`** so ML never crowds out the 
 
 | Responsibility | Python | Rust (`rust/src/`) |
 |----------------|--------|--------------------|
-| Entrypoint & CLI | `main.py` | `main.rs` |
-| Recognition state machine | `main.py` (`NowPlayingApp`) | `app.rs` |
-| Audio capture & resampler | `audio/audio_engine.py` | `audio/engine.rs` |
-| Local `YAMNet` detector | `audio/music_detector.py` | `audio/ml.rs` |
-| Shazam TLV & metadata | `audio/audio_utils.py` + `shazamio` | `audio/shazam.rs` |
-| Display loop & fades | `display/display_base.py` | `display/renderer.rs` |
-| Textures, swatch, `aHash` | `display/display_utils.py` | `display/assets.rs` |
-| Text rasterizer & marquee | `display/text_scroller.py` | `display/text.rs` |
-| Clock & drifting mosaic | `display/screensaver.py` | `display/mosaic.rs` |
+| Entrypoint & CLI | `python/main.py` | `main.rs` |
+| Recognition state machine | `python/main.py` (`NowPlayingApp`) | `app.rs` |
+| Audio capture & resampler | `python/audio/audio_engine.py` | `audio/engine.rs` |
+| Local `YAMNet` detector | `python/audio/music_detector.py` | `audio/ml.rs` |
+| Shazam TLV & metadata | `python/audio/audio_utils.py` + `shazamio` | `audio/shazam.rs` |
+| Display loop & fades | `python/display/display_base.py` | `display/renderer.rs` |
+| Textures, swatch, `aHash` | `python/display/display_utils.py` | `display/assets.rs` |
+| Text rasterizer & marquee | `python/display/text_scroller.py` | `display/text.rs` |
+| Clock & drifting mosaic | `python/display/screensaver.py` | `display/mosaic.rs` |
 | Wi-Fi bars | — | `common/wifi.rs` |
-| Config & layout enum | `common/paths.py` | `common/config.rs` |
-| Hybrid IPC bridge | `display/rust_ipc_client.py` | `common/ipc.rs` + `common/protocol.rs` |
+| Config & layout enum | `python/common/paths.py` | `common/config.rs` |
+| Hybrid IPC bridge | `python/display/rust_ipc_client.py` | `common/ipc.rs` + `common/protocol.rs` |
 
 ---
 
